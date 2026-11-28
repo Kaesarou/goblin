@@ -38,3 +38,17 @@ def test_repeated_bad_status_does_not_count_as_flapping():
                   reasons=("stale",), now=t+timedelta(milliseconds=i))
     assert c.metrics()["semantic_transitions"] == 1
     assert c.metrics()["coalesced_transitions"] == 0
+
+
+def test_outage_reason_counts_survive_flapping_coalescence():
+    c = QualityFlapCoalescer()
+    now = datetime(2026, 11, 24, 15, tzinfo=UTC)
+    for i in range(10):
+        c.invalid(symbol="AAPL", source="iex", status="rejected",
+                  reasons=(f"reason_{i}",), now=now + timedelta(seconds=i))
+    c.recovery(symbol="AAPL", source="iex", now=now+timedelta(seconds=80))
+    observed = c.metrics()
+    assert observed["coalesced_transitions"] == 9
+    assert observed["completed_outages"] == 1
+    assert observed["max_outage_seconds"] == 80
+    assert sum(observed["transition_causes"].values()) == 10

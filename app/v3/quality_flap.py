@@ -7,6 +7,7 @@ consult this observer.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 QUALITY_JOURNAL_COOLDOWN = timedelta(minutes=5)
@@ -27,6 +28,9 @@ class QualityFlapCoalescer:
         self.transitions = 0
         self.suppressed = 0
         self.written = 0
+        self.reason_counts = Counter()
+        self.completed_outages = 0
+        self.max_outage_seconds = 0.0
 
     def _state(self, symbol):
         return self.by_symbol.setdefault(symbol, _SymbolQuality())
@@ -38,6 +42,11 @@ class QualityFlapCoalescer:
         if state.current == signature:
             return None
         self.transitions += 1
+        label = f"{status}:{','.join(sorted(str(reason) for reason in reasons))}"
+        if len(self.reason_counts) < 64 or label in self.reason_counts:
+            self.reason_counts[label] += 1
+        else:
+            self.reason_counts["other"] += 1
         if state.current is None:
             state.invalid_since = at
         state.current = signature
@@ -65,6 +74,8 @@ class QualityFlapCoalescer:
         duration = max(0., (at - state.invalid_since).total_seconds()) if state.invalid_since else None
         state.current = None
         state.invalid_since = None
+        self.completed_outages += 1
+        self.max_outage_seconds = max(self.max_outage_seconds, duration or 0.)
         if (state.last_emitted is not None
                 and at - state.last_emitted < QUALITY_JOURNAL_COOLDOWN
                 and (duration is None or duration < SUSTAINED_OUTAGE.total_seconds())):
@@ -86,6 +97,9 @@ class QualityFlapCoalescer:
             "semantic_transitions": self.transitions, "journal_events": self.written,
             "coalesced_transitions": self.suppressed,
             "invalid_symbols": sum(s.current is not None for s in self.by_symbol.values()),
+            "completed_outages": self.completed_outages,
+            "max_outage_seconds": round(self.max_outage_seconds, 3),
+            "transition_causes": dict(self.reason_counts.most_common(12)),
             "symbols_with_pending_flaps": sum(
                 s.suppressed_since_last > 0 for s in self.by_symbol.values()),
         }
