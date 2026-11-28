@@ -56,3 +56,18 @@ with the original decision/receive timestamps. No historical experiment or
 statistical validation is claimed by this implementation.
 Compare baseline/adaptive only on the same run/same broker, then examine
 robustness across brokers and sessions. Do not promote to order authority.
+
+
+## Integrity correction (PR #133)
+
+The shadow-only exchange schedule rejects US/Paris holidays and US/Paris
+shortened-session bars. Live RR5 session authority remains unchanged.
+The calendar is curated/explicit; unsupported years fail closed and
+unscheduled exchange suspensions are NOT represented. Review each year
+against official calendars before enabling new dates.
+
+Per-arm equity and unrealized P/L are labelled VERIFIED only when all held
+symbols have a bid in the same decision window. ESTIMATED (up to 2-minute
+carry) and UNAVAILABLE (older/missing marks) are diagnostic only. Missing
+marks never grant new simulated exposure. Drawdown uses verified windows
+only; it is a sampling bound, not an observed-path maximum.

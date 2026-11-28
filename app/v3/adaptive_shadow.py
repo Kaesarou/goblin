@@ -7,6 +7,7 @@ quote that generated the intent or on an unobserved intraminute excursion.
 from __future__ import annotations
 
 import math
+from enum import StrEnum
 from collections import Counter, deque
 from dataclasses import replace
 from datetime import timedelta
@@ -23,8 +24,15 @@ STARTING_EQUITY = 100_000.0
 MIN_ENTRY_NOTIONAL = 10.0
 MIN_REMAINDER_NOTIONAL = 10.0
 WINDOW = timedelta(minutes=1)
+MAX_ACCEPTABLE_MARK_AGE = timedelta(minutes=2)
 MAX_BENCHMARK_AGE = timedelta(seconds=120)
 BENCHMARK_MOMENTUM = timedelta(minutes=15)
+
+
+class ValuationStatus(StrEnum):
+    VERIFIED = "verified"
+    ESTIMATED = "estimated"
+    UNAVAILABLE = "unavailable"
 
 
 def shadow_metadata(broker):
@@ -83,6 +91,26 @@ class _ShadowPortfolio:
 
     def portfolio(self):
         return self.book.portfolio(equity=self.equity())
+
+    def valuation_status(self):
+        """Mark-to-bid is authoritative for the proxy only if ALL held
+        symbols have a quote from the same completed decision window.
+        """
+        p = self.portfolio()
+        if not p.inventories:
+            return ValuationStatus.VERIFIED
+        if self.last_at is None:
+            return ValuationStatus.UNAVAILABLE
+        ages = [
+            self.last_at - self.mark_times[i.symbol]
+            for i in p.inventories if i.symbol in self.mark_times
+        ]
+        if len(ages) != len(p.inventories) or any(
+            age < timedelta(0) or age > MAX_ACCEPTABLE_MARK_AGE for age in ages
+        ):
+            return ValuationStatus.UNAVAILABLE
+        return (ValuationStatus.VERIFIED if all(age == timedelta(0) for age in ages)
+                else ValuationStatus.ESTIMATED)
 
     def _fee(self, notional):
         return self.cost_schedule.fixed_fee_per_fill + (
@@ -184,7 +212,9 @@ class _ShadowPortfolio:
             "side": intent.side, "purpose": intent.purpose.value,
             "adaptive_reason": intent.metadata.get("adaptive_reason"),
             "units": units, "price": price, "fee_assumption": fee,
-            "gross_realized_pnl": gross, "equity": self.equity(),
+            "gross_realized_pnl": gross,
+            "equity": (self.equity() if self.valuation_status() == ValuationStatus.VERIFIED else None),
+            "valuation_status": self.valuation_status().value,
         })
 
     def _age(self, inv):
@@ -247,8 +277,13 @@ class _ShadowPortfolio:
                                          low=market.midpoint, close=market.midpoint)
 
         portfolio = self.portfolio()
-        self.peak = max(self.peak, portfolio.equity)
-        self.drawdown = max(self.drawdown, 1 - portfolio.equity / self.peak)
+        status = self.valuation_status()
+        if status == ValuationStatus.VERIFIED:
+            self.peak = max(self.peak, portfolio.equity)
+            self.drawdown = max(self.drawdown, 1 - portfolio.equity / self.peak)
+            self.counts["verified_valuation_windows"] += 1
+        else:
+            self.counts[f"{status.value}_valuation_windows"] += 1
         self.counts["windows"] += 1
         if portfolio.active_inventory_count >= self.config.risk.max_inventories:
             self.counts["saturated_windows"] += 1
@@ -365,11 +400,19 @@ class _ShadowPortfolio:
 
     def metrics(self):
         p = self.portfolio()
+        valuation = self.valuation_status()
         return {
-            "arm": self.name, "equity": p.equity, "realized_net": self.balance - STARTING_EQUITY,
+            "arm": self.name, "equity": (p.equity if valuation == ValuationStatus.VERIFIED else None),
+            "estimated_equity": (p.equity if valuation != ValuationStatus.VERIFIED else None),
+            "valuation_status": valuation.value,
+            "verified_valuation_windows": self.counts["verified_valuation_windows"],
+            "realized_net": self.balance - STARTING_EQUITY,
             "gross_realized": self.gross, "assumed_fees": self.fees,
-            "unrealized_bid_pnl": p.equity - self.balance,
-            "max_drawdown": self.drawdown, "capital_observed_window_minutes": self.capital_minutes,
+            "unrealized_bid_pnl": (p.equity - self.balance if valuation == ValuationStatus.VERIFIED else None),
+            "estimated_unrealized_bid_pnl": (p.equity - self.balance if valuation != ValuationStatus.VERIFIED else None),
+            "max_drawdown": (self.drawdown if self.counts["verified_valuation_windows"] else None),
+            "max_drawdown_basis": "verified_windows_only",
+            "capital_observed_window_minutes": self.capital_minutes,
             "counts": dict(self.counts), "pending_intents": len(self.pending),
             "principal": sum(i.total_notional for i in p.inventories),
             "inventories": [{

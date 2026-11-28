@@ -38,6 +38,7 @@ from app.v3.models import DecisionBatch, DecisionReason, MarketState, OrderInten
 from app.v3.persistence import InventoryEventStore
 from app.v3.recovery import evaluate_restart_safety
 from app.v3.state_store import V3RuntimeStateStore
+from app.v3.shadow_exchange_calendar import session_for_shadow_bar
 
 logger = logging.getLogger(__name__)
 
@@ -934,12 +935,11 @@ class GoblinV3Runtime:
         # Use the session of the closed M1, not whichever session is current
         # after a delayed decision window has been processed.
         asof = batch.closed_at
-        session = self.trading_session_service.evaluate(
-            asset_class=AssetClass.EQUITY_US, now=asof - timedelta(microseconds=1))
-        if not session.session_active or not session.session_key or session.session_start_time is None:
+        # Shadow research uses the exchange calendar, including Thanksgiving
+        # and early closes. No change to broker order/session authority.
+        session = session_for_shadow_bar(AssetClass.EQUITY_US, asof)
+        if session is None:
             return
-        entry_session = self.trading_session_service.evaluate(
-            asset_class=AssetClass.EQUITY_US, now=asof)
         expected = {s for s in batch.expected_symbols
                     if self.asset_class_by_symbol.get(s) == AssetClass.EQUITY_US}
         if not expected:
@@ -952,12 +952,12 @@ class GoblinV3Runtime:
                     or quote.received_at > asof or quote.timestamp >= asof):
                 continue
             markets[symbol] = replace(market, entry_allowed=bool(
-                entry_session.new_entries_allowed
+                asof < session.end_utc - timedelta(minutes=60)
                 and self._transport_entry_allowed()
                 and self.coordinator.entry_allowed(symbol)))
         self.shadow_experiment.step(
-            asof=asof, session=session.session_key,
-            session_start=_utc(session.session_start_time),
+            asof=asof, session=session.key,
+            session_start=session.start_utc,
             expected=expected, markets=markets, features=batch.features)
 
     def _process_equity_independent_reduce_only(
