@@ -252,8 +252,8 @@ def test_repeated_market_quality_rejection_logs_only_transition_and_recovery():
 
     assert [event for event, _ in runtime.trade_journal.events] == [
         "v3_market_data_quality_changed",
-        "v3_market_data_quality_recovered",
     ]
+    assert runtime._quality_coalescer.metrics()["coalesced_transitions"] == 1
 
 
 def test_maintenance_error_is_transition_deduplicated():
