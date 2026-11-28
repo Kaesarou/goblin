@@ -79,3 +79,26 @@ def session_for_shadow_bar(asset_class: AssetClass, bar_closed_at: datetime) -> 
     if start < bar_closed_at <= end:
         return ResearchSession(asset_class, start, end, day, early)
     return None
+
+
+def completed_exchange_sessions_between(asset_class: AssetClass, previous: date, current: date) -> int:
+    """Number of official sessions (previous, current], including any missed
+    trading days. This is aging, never a new order permission.
+    """
+    if current < previous:
+        raise ValueError("Noncausal shadow session sequence")
+    count = 0
+    day = previous + timedelta(days=1)
+    while day <= current:
+        if asset_class == AssetClass.EQUITY_US:
+            closures = US_HOLIDAYS
+        elif asset_class == AssetClass.EQUITY_EU:
+            closures = PARIS_HOLIDAYS
+        else:
+            raise ValueError("Unsupported exchange in shadow session aging")
+        if day.year not in closures:
+            raise ValueError("Unverified exchange calendar year")
+        if day.weekday() < 5 and (day.month, day.day) not in closures[day.year]:
+            count += 1
+        day += timedelta(days=1)
+    return count
