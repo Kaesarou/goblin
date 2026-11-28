@@ -37,6 +37,7 @@ from app.v3.live_execution import V3BrokerExecutor
 from app.v3.models import DecisionBatch, DecisionReason, MarketState, OrderIntent
 from app.v3.persistence import InventoryEventStore
 from app.v3.recovery import evaluate_restart_safety
+from app.v3.quality_flap import QualityFlapCoalescer
 from app.v3.state_store import V3RuntimeStateStore
 from app.v3.shadow_exchange_calendar import session_for_shadow_bar
 
@@ -184,6 +185,7 @@ class GoblinV3Runtime:
         self._last_risk_breach_signature: tuple[str, ...] = ()
 
         self._market_quality_signature: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+        self._quality_coalescer = QualityFlapCoalescer()
         self._maintenance_errors: set[str] = set()
         self._last_logged_decision_signature: dict[str, tuple[object, ...]] = {}
         self._decision_reason_counts: Counter[str] = Counter()
@@ -1619,19 +1621,15 @@ class GoblinV3Runtime:
         status: MarketDataStatus,
         reasons: tuple[str, ...],
     ) -> None:
-        signature = (source.value, status.value, reasons)
-        if self._market_quality_signature.get(symbol) == signature:
-            return
-        self._market_quality_signature[symbol] = signature
-        self.trade_journal.write(
-            "v3_market_data_quality_changed",
-            {
-                "symbol": symbol,
-                "source": source.value,
-                "status": status.value,
-                "reasons": list(reasons),
-            },
-        )
+        # Only the journal record is coalesced; the quality validator and
+        # new-risk gate have already rejected this market snapshot.
+        observer = getattr(self, "_quality_coalescer", None)
+        if observer is None:
+            observer = self._quality_coalescer = QualityFlapCoalescer()
+        event = observer.invalid(symbol=symbol, source=source.value,
+                                 status=status.value, reasons=reasons)
+        if event is not None:
+            self.trade_journal.write(*event)
 
     def _record_market_quality_recovery(
         self,
@@ -1639,18 +1637,12 @@ class GoblinV3Runtime:
         symbol: str,
         source: MarketDataSource,
     ) -> None:
-        previous = self._market_quality_signature.pop(symbol, None)
-        if previous is None:
-            return
-        self.trade_journal.write(
-            "v3_market_data_quality_recovered",
-            {
-                "symbol": symbol,
-                "source": source.value,
-                "previous_status": previous[1],
-                "previous_reasons": list(previous[2]),
-            },
-        )
+        observer = getattr(self, "_quality_coalescer", None)
+        if observer is None:
+            observer = self._quality_coalescer = QualityFlapCoalescer()
+        event = observer.recovery(symbol=symbol, source=source.value)
+        if event is not None:
+            self.trade_journal.write(*event)
 
     def _record_maintenance_error(
         self,
@@ -1786,6 +1778,7 @@ class GoblinV3Runtime:
         return {
             "active_inventory_observability": inventory_observability,
             "adaptive_shadow": self._adaptive_shadow_metrics(),
+            "market_quality_coalescing": self._quality_coalescer.metrics(),
             **self.metrics,
             "decision_reason_counts": dict(
                 sorted(self._decision_reason_counts.items())
