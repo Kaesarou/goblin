@@ -186,3 +186,26 @@ def test_independent_arms_do_not_share_inventories():
     assert x.arms[0].book.active_for_symbol("AAPL") is not None
     assert x.arms[1].book.active_for_symbol("AAPL") is None
     assert x.metrics()["context"].regime == Regime.UNKNOWN
+
+
+def test_shadow_valuation_distinguishes_fresh_carry_and_unavailable():
+    from app.v3.adaptive_shadow import ValuationStatus
+    p, _ = arm()
+    step(p, NOW)
+    step(p, NOW + timedelta(minutes=1), price=89.)
+    assert p.valuation_status() == ValuationStatus.VERIFIED
+    assert p.metrics()["equity"] is not None
+    t = NOW + timedelta(minutes=2)
+    p.step(asof=t, session="day1", markets={}, features={}, regime=Regime.NORMAL)
+    assert p.valuation_status() == ValuationStatus.ESTIMATED
+    assert p.metrics()["equity"] is None
+    assert p.metrics()["estimated_equity"] is not None
+    p.step(asof=t+timedelta(minutes=3), session="day1",
+           markets={}, features={}, regime=Regime.NORMAL)
+    assert p.valuation_status() == ValuationStatus.UNAVAILABLE
+    assert p.metrics()["equity"] is None
+    assert p.metrics()["unrealized_bid_pnl"] is None
+    assert p.counts["unavailable_valuation_windows"] > 0
+    # Fresh valuation restores verified status and the ability to calculate P/L.
+    step(p, t+timedelta(minutes=4), price=88.)
+    assert p.valuation_status() == ValuationStatus.VERIFIED
