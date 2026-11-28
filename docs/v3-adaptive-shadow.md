@@ -9,10 +9,11 @@ the current runtime, not trading.
 
 ## Experimental assumptions (not calibrated)
 
-- Each arm starts flat at USD 100,000 on every runtime process start. For now
-  no restart recovery of shadow state: analyze each run separately. Existing
-  demo positions are not imported into either arm. EU/crypto are excluded until
-  quote/account currency normalization is independently validated.
+- Each arm starts flat at USD 100,000 **only when no broker-scoped shadow
+  checkpoint exists**. Subsequent restarts restore both arms, pending intents,
+  trailing history and regime; invalid/mismatched snapshots disable shadow
+  instead of silently reinitializing. Existing demo positions are not
+  imported into either arm. EU/crypto remain excluded pending currency checks.
 - Fills use the next consecutive accepted M1 decision quote, ask for buys and
   bid for sells. No intraminute fills, no bridging missing minutes or overnight
   gaps. This intentionally conservative proxy is not execution parity.
@@ -71,3 +72,21 @@ symbols have a bid in the same decision window. ESTIMATED (up to 2-minute
 carry) and UNAVAILABLE (older/missing marks) are diagnostic only. Missing
 marks never grant new simulated exposure. Drawdown uses verified windows
 only; it is a sampling bound, not an observed-path maximum.
+
+
+## Persistence and restart
+
+The runtime lease protects a broker-scoped atomic JSON snapshot in
+`data/shadow/adaptive_rr5_v1/state.json` (relative to its dedicated database
+parent), **outside** `data/logs`; normal log-reset deployments do not touch it.
+The state has version, SHA-256 integrity digest, broker/universe/strategy/cost
+and calendar fingerprint. The entire two-arm simulation persists after each
+observed M1 decision, including hanging intents and market/regime context.
+No SQLite/broker ledger tables are changed. A corrupted state or changed
+universe fails closed for shadow and records an explicit startup diagnostic;
+RR5 broker processing remains independently active.
+Session age counts real verified market sessions between successive observed
+market days, even if a broker missed an intermediate day.
+
+First deployment of this PR creates a NEW state because previous versions did
+not checkpoint shadow. Comparisons before that deployment are separate cohorts.

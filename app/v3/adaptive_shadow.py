@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from enum import StrEnum
 from collections import Counter, deque
+from zoneinfo import ZoneInfo
 from dataclasses import replace
 from datetime import timedelta
 
@@ -19,6 +20,8 @@ from app.v3.adaptive_policy import (
 from app.v3.book import InventoryBook
 from app.v3.forager import ForagerCandidate, NoVolumeForager
 from app.v3.models import ExecutionStyle, IntentPurpose, OrderIntent, PortfolioState
+from app.instruments.models import AssetClass
+from app.v3.shadow_exchange_calendar import completed_exchange_sessions_between
 
 STARTING_EQUITY = 100_000.0
 MIN_ENTRY_NOTIONAL = 10.0
@@ -41,7 +44,8 @@ def shadow_metadata(broker):
         "authority": "none",
         "universe": "US_equities_only_USD_quote_proxy",
         "starting_equity": STARTING_EQUITY,
-        "starting_state": "flat_independent_per_runtime_run",
+        "starting_state": "restored_broker_scoped_checkpoint_or_flat_on_first_run",
+        "persistence": "atomic_versioned_state_outside_logs",
         "fill_model": "next_consecutive_M1_quote_touch_bid_ask_no_intraminute_fill",
         "cost_model": "broker_research_schedule_per_request_not_confirmed_fees",
         "age_model": "observed_US_session_transitions_since_initial_fill",
@@ -227,13 +231,13 @@ class _ShadowPortfolio:
                 and self.allocation.entry_allowed(symbol=symbol, regime=regime,
                                                  inventories=inventories))
 
-    def step(self, *, asof, session, markets, features, regime):
+    def step(self, *, asof, session, markets, features, regime, session_gap=1):
         if self.last_at is not None and asof <= self.last_at:
             return
         consecutive = self.last_at is not None and asof - self.last_at == WINDOW
         same_session = self.last_session == session
         if not same_session:
-            self.session_index += 1
+            self.session_index += session_gap
         self.last_at, self.last_session = asof, session
         markets = {s: m for s, m in markets.items() if _valid(m)}
         for symbol, market in markets.items():
@@ -432,7 +436,7 @@ class _ShadowPortfolio:
 class ShadowExperiment:
     """Research feed consumer with its own books; receives no execution adapter."""
     def __init__(self, *, planner, config, cost_schedule, journal, benchmark_symbols,
-                 policy=None):
+                 policy=None, state_store=None):
         self.policy = policy or AdaptiveConfig()
         self.journal = journal
         self.benchmark_symbols = tuple(benchmark_symbols)
@@ -445,10 +449,27 @@ class ShadowExperiment:
                              cost_schedule=cost_schedule, emit=self._emit, policy=self.policy),
         )
         self.last_at = self.session = self.last_regime = self.last_report_at = None
+        self.last_session_date = None
+        self.state_store = state_store
         self.benchmark_reference = {}
         self.symbol_reference = {}
         self.disabled_reason = None
         self.current_context = None
+        if state_store is not None:
+            try:
+                if state_store.restore(self):
+                    self._emit("adaptive_shadow_state_restored", {
+                        "asof": self.last_at, "session": self.session,
+                        "state_path": str(state_store.path),
+                    })
+            except Exception as exc:
+                # Preserve evidence, never turn a corrupt or differently scoped
+                # checkpoint into a new 100k experiment.
+                self.disabled_reason = f"shadow_state_restore_failed:{type(exc).__name__}"
+                self._emit("adaptive_shadow_state_error", {
+                    "reason": self.disabled_reason,
+                    "state_path": str(state_store.path),
+                })
 
     def _emit(self, event, payload):
         self.journal.write(event, payload)
@@ -502,6 +523,16 @@ class ShadowExperiment:
             self.regime.reset()
         elif self.last_at is not None and asof - self.last_at != WINDOW:
             self.regime.reset()
+        trading_day = session_start.astimezone(ZoneInfo("America/New_York")).date()
+        if session != self.session:
+            session_gap = (1 if self.last_session_date is None
+                           else completed_exchange_sessions_between(
+                               AssetClass.EQUITY_US, self.last_session_date, trading_day))
+            if session_gap <= 0:
+                raise ValueError("Noncausal shadow trading session sequence")
+        else:
+            session_gap = 0
+        self.last_session_date = trading_day
         self.last_at = asof
         markets = {s: m for s, m in markets.items() if s in expected and _valid(m)}
         returns = [m.midpoint / self.symbol_reference.setdefault(s, m.midpoint) - 1
@@ -518,10 +549,21 @@ class ShadowExperiment:
             })
         for arm in self.arms:
             arm.step(asof=asof, session=session, markets=markets, features=features,
-                     regime=context.regime)
+                     regime=context.regime, session_gap=session_gap)
         if self.last_report_at is None or asof - self.last_report_at >= timedelta(minutes=5):
             self.last_report_at = asof
             self._emit("adaptive_shadow_checkpoint", {"asof": asof, **self.metrics()})
+        # At every M1 window, not merely every 5-minute log checkpoint, so
+        # restart preserves pending intents, trailing extrema and age exactly.
+        if self.state_store is not None:
+            try:
+                self.state_store.save(self)
+            except Exception as exc:
+                self.disabled_reason = f"shadow_state_write_failed:{type(exc).__name__}"
+                self._emit("adaptive_shadow_state_error", {
+                    "reason": self.disabled_reason,
+                    "asof": asof, "state_path": str(self.state_store.path),
+                })
 
     def metrics(self):
         return {

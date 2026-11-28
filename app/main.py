@@ -28,6 +28,8 @@ from app.runtime.storage_scope import RuntimeStorageScope
 from app.runtime.trading_session_window import regular_market_session_service
 from app.utils.logging import configure_logging
 from app.v3.adaptive_shadow import ShadowExperiment
+from app.v3.adaptive_policy import AdaptiveConfig
+from app.v3.shadow_state import ShadowStateStore
 from app.v3.config import RecoverabilityConfig, etoro5_research_config
 from app.v3.economics import EconomicsModel, broker_cost_schedule
 from app.v3.features import OnlineFeatureEngine
@@ -393,6 +395,18 @@ def _run_main(settings: Settings, storage: RuntimeStorageScope) -> None:
             try:
                 # Separate bounded artifact; never competes for the trade
                 # journal's per-stream soft budget or touches broker state.
+                shadow_policy = AdaptiveConfig()
+                us_watchlist = sorted(
+                    symbol for symbol in symbols
+                    if asset_class_by_symbol[symbol] == AssetClass.EQUITY_US
+                )
+                us_benchmarks = settings.benchmark_symbols_by_asset_class()[AssetClass.EQUITY_US]
+                state = ShadowStateStore(
+                    root=storage.root, broker=settings.broker,
+                    watchlist=us_watchlist, benchmark_symbols=us_benchmarks,
+                    policy=shadow_policy, strategy_config=config,
+                    cost_schedule=cost_schedule,
+                )
                 shadow_experiment = ShadowExperiment(
                     planner=planner, config=config, cost_schedule=cost_schedule,
                     journal=JsonlJournal(
@@ -401,7 +415,8 @@ def _run_main(settings: Settings, storage: RuntimeStorageScope) -> None:
                         hard_max_bytes=32 * 1024 * 1024,
                         min_free_bytes=1024 * 1024 * 1024,
                     ),
-                    benchmark_symbols=settings.benchmark_symbols_by_asset_class()[AssetClass.EQUITY_US],
+                    benchmark_symbols=us_benchmarks,
+                    policy=shadow_policy, state_store=state,
                 )
             except Exception:
                 logger.exception("Could not initialize adaptive shadow; active RR5 remains unchanged")
