@@ -84,6 +84,9 @@ class EtoroClient(BrokerClient):
     etoro_api_base_url = 'https://public-api.etoro.com'
     account_equity_source = ACCOUNT_EQUITY_SOURCE
     open_price_sanity_required = True
+    # eToro HTTP 4xx terminal close refusals require broker-specific manual
+    # resolution; Alpaca and paper have different pre-submit semantics.
+    permanent_close_rejection_guard = True
 
     def __init__(
         self,
