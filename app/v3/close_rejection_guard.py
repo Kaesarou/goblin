@@ -71,6 +71,13 @@ class CloseRejectionGuard:
             # included "...status=400" in their sanitized exception text.
             match = re.search(r"\bstatus=(4\d\d)\b", str(payload.get("error", "")))
             status = int(match.group(1)) if match else None
+        if "broker_explicit_rejection" in payload:
+            if payload["broker_explicit_rejection"] is not True:
+                return
+        elif status is None or status in {408, 409, 425, 429}:
+            # Legacy evidence without authoritative eToro HTTP 4xx status
+            # cannot quarantine a leg; local/pre-submit rejects are retryable.
+            return
         self.blocked[position_id] = BlockedCloseLeg(
             position_id=position_id,
             inventory_id=event.inventory_id,

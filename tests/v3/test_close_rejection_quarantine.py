@@ -51,6 +51,7 @@ def reject_one_close(executor, name):
 
 def test_explicit_400_blocks_retries_across_new_intents_and_restart(tmp_path):
     broker = Broker()
+    broker.permanent_close_rejection_guard = True
     executor = make_executor(tmp_path, broker=broker)
     context = reject_one_close(executor, "first")
     assert not executor.new_risk_allowed
@@ -77,6 +78,7 @@ def test_explicit_400_blocks_retries_across_new_intents_and_restart(tmp_path):
 
 def test_legacy_rejection_is_replayed_without_new_broker_post(tmp_path):
     broker = Broker()
+    broker.permanent_close_rejection_guard = True
     executor = make_executor(tmp_path, broker=broker)
     event = InventoryEvent(
         event_id="legacy-close-error", inventory_id="inv",
@@ -98,7 +100,9 @@ def test_legacy_rejection_is_replayed_without_new_broker_post(tmp_path):
 
 
 def test_other_leg_can_reduce_only_but_buy_is_halted(tmp_path):
-    executor = make_executor(tmp_path)
+    broker = Broker()
+    broker.permanent_close_rejection_guard = True
+    executor = make_executor(tmp_path, broker=broker)
     reject_one_close(executor, "blocked")
     store = executor.event_store
     store.append(InventoryEvent(
@@ -109,6 +113,7 @@ def test_other_leg_can_reduce_only_but_buy_is_halted(tmp_path):
         strategy_version="INVENTORY_RR5_ETORO5_V1",
     ))
     broker = Broker()
+    broker.permanent_close_rejection_guard = True
     restarted = V3BrokerExecutor(
         broker=broker, task_runner=executor.task_runner,
         event_store=store, book=InventoryBook.from_events(store.events()),
@@ -125,6 +130,7 @@ def test_other_leg_can_reduce_only_but_buy_is_halted(tmp_path):
 
 def test_manual_ack_is_read_only_verified_dryrun_and_restart_safe(tmp_path):
     broker = Broker()
+    broker.permanent_close_rejection_guard = True
     executor = make_executor(tmp_path, broker=broker)
     reject_one_close(executor, "blocked")
     args = dict(
@@ -149,7 +155,9 @@ def test_manual_ack_is_read_only_verified_dryrun_and_restart_safe(tmp_path):
 
 
 def test_unknown_submission_remains_on_existing_confirmation_path(tmp_path):
-    executor = make_executor(tmp_path)
+    broker = Broker()
+    broker.permanent_close_rejection_guard = True
+    executor = make_executor(tmp_path, broker=broker)
     inventory = executor.book.active_for_symbol("AAPL")
     assert executor.schedule(_close_intent(inventory, "unknown"), snapshot=quote())
     kind, operation, context, task_id, lane = executor.task_runner.submissions[-1]

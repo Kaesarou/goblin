@@ -143,7 +143,12 @@ class V3BrokerExecutor:
         # Old CLOSE_SUBMISSION_FAILED events are sufficient to restore the
         # quarantine after an upgrade/restart, including VOW3.DE's 400s.
         # This is per broker position, not per generated strategy intent.
-        self._close_rejection_guard = CloseRejectionGuard(event_store.events())
+        self._close_rejection_guard_enabled = bool(
+            getattr(broker, "permanent_close_rejection_guard", False)
+        )
+        self._close_rejection_guard = CloseRejectionGuard(
+            event_store.events() if self._close_rejection_guard_enabled else ()
+        )
         self.book = book
         self._close_rejection_guard.retain_active_legs(book.active_broker_position_ids())
         self.strategy_version = strategy_version
@@ -1979,19 +1984,30 @@ class V3BrokerExecutor:
             failed_at = _utc_now()
             event_type = ("CLOSE_SUBMISSION_UNKNOWN" if unknown else "CLOSE_SUBMISSION_FAILED")
             event_id = f"{context.action_id}:close-error"
+            status = _http_status(completion.error)
+            terminal_http = (
+                status is not None and 400 <= status < 500
+                and status not in {408, 409, 425, 429}
+            )
+            explicit_rejection = (
+                self._close_rejection_guard_enabled
+                and isinstance(completion.error, ClosePositionRejectedError)
+                and (terminal_http or completion.error.broker_response is not None)
+            )
             failure_payload = {
                 **payload,
                 "close_order_id": close_order_id,
                 "error": str(completion.error),
                 "error_type": type(completion.error).__name__,
-                "http_status": _http_status(completion.error),
+                "http_status": status,
+                "broker_explicit_rejection": explicit_rejection,
             }
             recorded = self._append(
                 event_type=event_type, inventory_id=context.inventory_id,
                 event_id=event_id, payload=failure_payload, occurred_at=failed_at,
             )
-            if isinstance(completion.error, ClosePositionRejectedError):
-                # Explicit broker refusal -> block this *leg*, across every
+            if explicit_rejection:
+                # Explicit eToro broker refusal -> block this *leg*, across every
                 # subsequent new intent and across process restarts. A price,
                 # quantity or strategy intent change is NOT proof of recovery.
                 self._close_rejection_guard.observe(InventoryEvent(
