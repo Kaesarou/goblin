@@ -25,7 +25,7 @@ from app.v3.models import (
 )
 from app.v3.shadow_exchange_calendar import CALENDAR_VERSION
 
-STATE_SCHEMA = "adaptive_shadow_checkpoint_v1"
+STATE_SCHEMA = "adaptive_shadow_checkpoint_v2"
 ARM_FIELDS = (
     "balance", "gross", "fees", "peak", "drawdown",
     "capital_minutes", "last_session", "session_index",
@@ -179,7 +179,10 @@ def _experiment_snapshot(experiment):
 class ShadowStateStore:
     def __init__(self, *, root, broker, watchlist, benchmark_symbols,
                  policy, strategy_config, cost_schedule):
-        self.path = Path(root).resolve() / "shadow" / "adaptive_rr5_v1" / "state.json"
+        # Keep the faulty v1 age history intact for forensic comparison; v2
+        # starts an explicitly distinct research cohort, never silently
+        # merges observations measured with the old session counter.
+        self.path = Path(root).resolve() / "shadow" / "adaptive_rr5_v2" / "state.json"
         if not broker.endswith("_demo"):
             raise ValueError("Shadow checkpoint is restricted to DEMO brokers")
         self.identity = {
