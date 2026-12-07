@@ -20,6 +20,7 @@ from app.market.models import MarketSnapshot
 from app.runtime.broker_task_runner import BrokerTaskCompletion, BrokerTaskLane
 from app.v3.book import InventoryBook
 from app.v3.broker_fee_evidence import broker_order_cost_evidence
+from app.v3.close_rejection_guard import CloseRejectionGuard
 from app.v3.close_recovery import (
     _CloseContext,
     _PendingCloseConfirmation,
@@ -139,6 +140,10 @@ class V3BrokerExecutor:
         self.broker = broker
         self.task_runner = task_runner
         self.event_store = event_store
+        # Old CLOSE_SUBMISSION_FAILED events are sufficient to restore the
+        # quarantine after an upgrade/restart, including VOW3.DE's 400s.
+        # This is per broker position, not per generated strategy intent.
+        self._close_rejection_guard = CloseRejectionGuard(event_store.events())
         self.book = book
         self.strategy_version = strategy_version
         self.model_version = model_version
@@ -541,6 +546,10 @@ class V3BrokerExecutor:
         # of silently submitting only the currently unlocked subset of the plan.
         if any(request.position_id in self._active_close_mutations_by_position
                for request in plan.requests):
+            return False
+        if self._close_rejection_guard.blocks_plan(plan.requests):
+            # Do not submit a partial pro-rata plan with a blocked leg. This
+            # never erases reduce-only authority for *other* broker positions.
             return False
         scheduled = False
         for request in plan.requests:
@@ -1563,6 +1572,7 @@ class V3BrokerExecutor:
             "mutation_confirmation_attempts": self._mutation_confirmation_attempts,
             "economics_only_confirmation_attempts": self._economics_confirmation_attempts,
             "active_close_mutation_count": len(self._active_close_mutations_by_position),
+            "explicit_close_rejection_quarantine": self._close_rejection_guard.metrics(),
             "active_close_mutations": [
                 {"action_id": c.action_id, "position_id": c.position_id,
                  "requested_units": c.requested_units, "pre_close_units": c.pre_close_units,
@@ -1958,21 +1968,35 @@ class V3BrokerExecutor:
                 completion.error.close_order_id or context.client_order_id
                 if unknown else None
             )
-            self._append(
-                event_type=(
-                    "CLOSE_SUBMISSION_UNKNOWN"
-                    if unknown
-                    else "CLOSE_SUBMISSION_FAILED"
-                ),
-                inventory_id=context.inventory_id,
-                event_id=f"{context.action_id}:close-error",
-                payload={
-                    **payload,
-                    "close_order_id": close_order_id,
-                    "error": str(completion.error),
-                    "error_type": type(completion.error).__name__,
-                },
+            failed_at = _utc_now()
+            event_type = ("CLOSE_SUBMISSION_UNKNOWN" if unknown else "CLOSE_SUBMISSION_FAILED")
+            event_id = f"{context.action_id}:close-error"
+            failure_payload = {
+                **payload,
+                "close_order_id": close_order_id,
+                "error": str(completion.error),
+                "error_type": type(completion.error).__name__,
+                "http_status": _http_status(completion.error),
+            }
+            recorded = self._append(
+                event_type=event_type, inventory_id=context.inventory_id,
+                event_id=event_id, payload=failure_payload, occurred_at=failed_at,
             )
+            if isinstance(completion.error, ClosePositionRejectedError):
+                # Explicit broker refusal -> block this *leg*, across every
+                # subsequent new intent and across process restarts. A price,
+                # quantity or strategy intent change is NOT proof of recovery.
+                self._close_rejection_guard.observe(InventoryEvent(
+                    event_id=event_id, inventory_id=context.inventory_id,
+                    event_type=event_type, occurred_at=failed_at,
+                    payload=failure_payload, strategy_version=self.strategy_version,
+                    model_version=self.model_version,
+                ))
+                if not recorded:
+                    # In-memory block is active, but the durable gate cannot
+                    # be trusted across restarts. Fail closed for all entries.
+                    self.halted_reason = "close_rejection_ledger_persistence_failed"
+                    raise RuntimeError("Permanent broker close rejection could not be persisted")
             if unknown:
                 self._unknown_close_action_ids.add(context.action_id)
                 if self.halted_reason is None:
