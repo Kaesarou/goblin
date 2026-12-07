@@ -48,7 +48,8 @@ def shadow_metadata(broker):
         "persistence": "atomic_versioned_state_outside_logs",
         "fill_model": "next_consecutive_M1_quote_touch_bid_ask_no_intraminute_fill",
         "cost_model": "broker_research_schedule_per_request_not_confirmed_fees",
-        "age_model": "observed_US_session_transitions_since_initial_fill",
+        "age_model": "calendar_verified_US_sessions_since_initial_fill_v2",
+        "research_cohort": "adaptive_rr5_shadow_age_v2",
         "policy": AdaptiveConfig().metadata(),
     }
 
@@ -516,22 +517,34 @@ class ShadowExperiment:
     def step(self, *, asof, session, session_start, expected, markets, features):
         if self.disabled_reason is not None or (self.last_at is not None and asof <= self.last_at):
             return
-        if session != self.session:
+        # Determine and validate the exchange-session transition BEFORE
+        # mutating self.session. Prior code assigned self.session first, then
+        # checked for a change again: session_gap was therefore always zero.
+        changed = session != self.session
+        trading_day = session_start.astimezone(ZoneInfo("America/New_York")).date()
+        if changed:
+            if self.session is None:
+                if self.last_session_date is not None:
+                    raise ValueError("Shadow session key missing with a recorded trading date")
+                session_gap = 1
+            else:
+                if self.last_session_date is None:
+                    raise ValueError("Shadow missing preceding trading date")
+                session_gap = completed_exchange_sessions_between(
+                    AssetClass.EQUITY_US, self.last_session_date, trading_day)
+                if session_gap <= 0:
+                    raise ValueError("Noncausal shadow trading session sequence")
+        else:
+            if self.last_session_date != trading_day:
+                raise ValueError("Shadow session key reused across distinct exchange days")
+            session_gap = 0
+        if changed:
             self.session = session
             self.symbol_reference.clear()
             self.benchmark_reference.clear()
             self.regime.reset()
         elif self.last_at is not None and asof - self.last_at != WINDOW:
             self.regime.reset()
-        trading_day = session_start.astimezone(ZoneInfo("America/New_York")).date()
-        if session != self.session:
-            session_gap = (1 if self.last_session_date is None
-                           else completed_exchange_sessions_between(
-                               AssetClass.EQUITY_US, self.last_session_date, trading_day))
-            if session_gap <= 0:
-                raise ValueError("Noncausal shadow trading session sequence")
-        else:
-            session_gap = 0
         self.last_session_date = trading_day
         self.last_at = asof
         markets = {s: m for s, m in markets.items() if s in expected and _valid(m)}

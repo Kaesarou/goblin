@@ -90,3 +90,20 @@ market days, even if a broker missed an intermediate day.
 
 First deployment of this PR creates a NEW state because previous versions did
 not checkpoint shadow. Comparisons before that deployment are separate cohorts.
+
+
+## Shadow session aging correction (candidate v2)
+
+The initial release of shadow aging had an ordering bug: the session key was
+assigned before computing the exchange-calendar gap, leaving every inventory's
+age at zero. The corrected engine computes and validates the transition from
+the **previous** key/date, then mutates state once. Weekends and holidays do
+not age an inventory, abbreviated exchange sessions count exactly once, and
+missing observed market days are included in age. A reinforcement does not
+reset the first-entry age.
+
+To avoid mixing invalid pre-fix measurements with valid measurements, checkpoint
+schema and path advance to `shadow/adaptive_rr5_v2/state.json`. The old
+`adaptive_rr5_v1/state.json` remains untouched for audit; the v2 arms start
+flat at 100,000 USD exactly once, then resume normally from their v2 checkpoint.
+Do not splice the two cohorts into one performance series.
