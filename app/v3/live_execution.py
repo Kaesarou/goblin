@@ -145,6 +145,7 @@ class V3BrokerExecutor:
         # This is per broker position, not per generated strategy intent.
         self._close_rejection_guard = CloseRejectionGuard(event_store.events())
         self.book = book
+        self._close_rejection_guard.retain_active_legs(book.active_broker_position_ids())
         self.strategy_version = strategy_version
         self.model_version = model_version
         self.runtime_state_store = runtime_state_store or V3RuntimeStateStore(event_store.path)
@@ -294,8 +295,13 @@ class V3BrokerExecutor:
 
     @property
     def new_risk_allowed(self) -> bool:
+        self._close_rejection_guard.retain_active_legs(self.book.active_broker_position_ids())
+        # If the broker explicitly cannot close an existing leg, do not add
+        # fresh exposure elsewhere while the failed exit remains unresolved.
+        # Reduce-only on other positions remains available.
         return (self.halted_reason is None and not self._notional_anomaly_action_ids
-                and not self._open_economics.price_anomalies)
+                and not self._open_economics.price_anomalies
+                and not self._close_rejection_guard.blocked)
 
     def schedule(self, intent: OrderIntent, *, snapshot: MarketSnapshot) -> bool:
         if intent.side.upper() != "BUY":
@@ -547,6 +553,7 @@ class V3BrokerExecutor:
         if any(request.position_id in self._active_close_mutations_by_position
                for request in plan.requests):
             return False
+        self._close_rejection_guard.retain_active_legs(self.book.active_broker_position_ids())
         if self._close_rejection_guard.blocks_plan(plan.requests):
             # Do not submit a partial pro-rata plan with a blocked leg. This
             # never erases reduce-only authority for *other* broker positions.
@@ -1573,6 +1580,7 @@ class V3BrokerExecutor:
             "economics_only_confirmation_attempts": self._economics_confirmation_attempts,
             "active_close_mutation_count": len(self._active_close_mutations_by_position),
             "explicit_close_rejection_quarantine": self._close_rejection_guard.metrics(),
+            "new_risk_blocked_by_close_rejection": bool(self._close_rejection_guard.blocked),
             "active_close_mutations": [
                 {"action_id": c.action_id, "position_id": c.position_id,
                  "requested_units": c.requested_units, "pre_close_units": c.pre_close_units,

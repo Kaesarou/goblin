@@ -84,6 +84,14 @@ class CloseRejectionGuard:
             full_close=bool(payload.get("full_close", False)),
         )
 
+    def retain_active_legs(self, active_position_ids) -> None:
+        # A terminally closed position must not quarantine unrelated trading
+        # forever. Ledger-backed active positions, not expired timeouts, decide.
+        active = {str(pid) for pid in active_position_ids}
+        for position_id in tuple(self.blocked):
+            if position_id not in active:
+                self.blocked.pop(position_id, None)
+
     def blocks_plan(self, requests) -> bool:
         if any(str(request.position_id) in self.blocked for request in requests):
             # Pro-rata close is atomic: never silently execute only unblocked legs.

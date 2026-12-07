@@ -87,8 +87,22 @@ def test_noncausal_new_session_does_not_mutate_state(tmp_path):
     window(shadow, date(2026, 11, 30))
     previous = (shadow.session, shadow.last_at, shadow.last_session_date,
                 tuple(a.session_index for a in shadow.arms))
+    # A stale M1 window is ignored, not reprocessed or used to age the book.
+    window(shadow, date(2026, 11, 27))
+    assert (shadow.session, shadow.last_at, shadow.last_session_date,
+            tuple(a.session_index for a in shadow.arms)) == previous
+
+    # A forward clock associated with a regressing exchange-session key is
+    # a causal integrity error. It must not mutate saved session age.
+    future = datetime(2026, 12, 1, 14, 31, tzinfo=UTC)
+    stale_session_start = datetime(2026, 11, 27, 14, 30, tzinfo=UTC)
     with pytest.raises(ValueError, match="Noncausal"):
-        window(shadow, date(2026, 11, 27))
+        shadow.step(
+            asof=future, session="US:2026-11-27",
+            session_start=stale_session_start,
+            expected={"AAPL"}, markets={"AAPL": market(future, price=95)},
+            features={},
+        )
     assert (shadow.session, shadow.last_at, shadow.last_session_date,
             tuple(a.session_index for a in shadow.arms)) == previous
 
