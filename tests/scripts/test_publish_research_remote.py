@@ -157,3 +157,92 @@ def test_immutable_conflict_refused():
     store.flush()
     with pytest.raises(ValueError, match="Immutable"):
         store._stage(path, b"two", immutable=True)
+
+
+
+def test_remote_readback_rejects_missing_or_corrupt_chunks(tmp_path):
+    from scripts import verify_research_remote as verifier
+
+    root, gen = source(tmp_path)
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root})
+    doc, manifest, head = verifier.verify_remote(store, "etoro_demo", gen)
+    assert head == api.head
+    digest = doc["files"]["candles.jsonl"]["chunks"][0]
+    sha = store.entry(remote.PREFIX + f"objects/{digest[:2]}/{digest}.bin")
+    api.blobs[sha] = b"corrupt"
+    with pytest.raises(ValueError):
+        verifier.verify_remote(store, "etoro_demo", gen)
+
+
+def test_retention_rejects_active_and_changed_local_files(tmp_path, monkeypatch):
+    from scripts import verify_research_remote as verifier
+
+    root, gen = source(tmp_path)
+    (root.parent / ".deployment.lock").touch()
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root})
+    monkeypatch.setattr(verifier.os, "geteuid", lambda: 0)
+    with pytest.raises(ValueError, match="active"):
+        verifier.prune_verified(store, "etoro_demo", None, root=root)
+    sealed = root / capture.ARCHIVE_NAME / gen
+    (sealed / "candles.jsonl").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="exactly"):
+        verifier.prune_verified(store, "etoro_demo", gen, root=root)
+    assert (sealed / "candles.jsonl").read_bytes() == b"changed"
+    assert (root / "logs").exists()
+
+
+def test_retention_requires_verified_remote_and_preserves_active(tmp_path, monkeypatch):
+    from scripts import verify_research_remote as verifier
+
+    root, gen = source(tmp_path)
+    (root.parent / ".deployment.lock").touch()
+    (root / "logs" / "active.jsonl").write_bytes(b"active")
+    monkeypatch.setattr(verifier.os, "geteuid", lambda: 0)
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    sealed = root / capture.ARCHIVE_NAME / gen
+    with pytest.raises(FileNotFoundError):
+        verifier.prune_verified(store, "etoro_demo", gen, root=root)
+    assert sealed.exists()
+    remote.collect_remote(store, {"etoro_demo": root})
+    assert verifier.prune_verified(store, "etoro_demo", gen, root=root)
+    assert not sealed.exists()
+    assert (root / "logs" / "active.jsonl").read_bytes() == b"active"
+    assert not list((root / verifier.TRASH).iterdir())
+
+
+def test_interrupted_retention_rechecks_remote_before_retry(tmp_path, monkeypatch):
+    import os
+    from scripts import verify_research_remote as verifier
+
+    root, gen = source(tmp_path)
+    (root.parent / ".deployment.lock").touch()
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root})
+    monkeypatch.setattr(verifier.os, "geteuid", lambda: 0)
+    # CI runs unprivileged; root ownership check is simulated only for
+    # the test-created private tombstone directory.
+    original_stat = Path.stat
+    from types import SimpleNamespace
+    def fake_stat(path, *args, **kwargs):
+        result = original_stat(path, *args, **kwargs)
+        if path.name == verifier.TRASH:
+            return SimpleNamespace(st_uid=0, st_mode=result.st_mode)
+        return result
+    def interrupted(path):
+        (path / "candles.jsonl").unlink()
+        raise OSError("synthetic interrupted removal")
+    with monkeypatch.context() as patch:
+        patch.setattr(verifier.shutil, "rmtree", interrupted)
+        interrupted.avoids_symlink_attacks = True
+        with pytest.raises(OSError):
+            verifier.prune_verified(store, "etoro_demo", gen, root=root)
+    assert len(list((root / verifier.TRASH).iterdir())) == 1
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    assert verifier.prune_verified(store, "etoro_demo", gen, root=root)
+    assert not list((root / verifier.TRASH).iterdir())

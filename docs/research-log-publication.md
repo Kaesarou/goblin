@@ -71,3 +71,28 @@ supported extended attributes. Verify permissions with a real service-account
 read before activation. Never grant the publisher access to broker .env or
 SQLite files. No service-account configuration, API credential, or retention policy
 is assumed to have been installed by this PR.
+
+## Streaming remote readback and manual sealed retention
+
+Install `verify_research_remote.py` alongside the two publisher modules.
+The read-only verification command fetches each referenced Git blob,
+validates its Git object SHA, SHA-256, chunk length and whole-file digest,
+without writing a restored copy on the host.
+
+```bash
+python3 verify_research_remote.py --credential-file /etc/goblin-log-publisher/github-token --broker etoro_demo --active
+```
+
+The optional `--generation GENERATION` selects a sealed manifest instead.
+`--apply` is an explicit root-only operation for one sealed generation;
+it is not enabled by the publisher timer or any deployment. It requires
+full remote readback and exact local identity and file hashes under the
+host deployment lock. No active logs or runtime state are eligible.
+An interrupted removal leaves a root-private tombstone; retry must
+re-verify the remote data and all surviving files. A changed remote main
+during verification, network failure or missing data prevents deletion.
+The request budget can prevent verification of very large generations;
+in that case retain the source and report the failure. No automatic
+retention or absolute disk-pressure guarantee is claimed yet. Before
+activation, test real publication/readback and define handling for
+sustained remote outages and growing active journals.
