@@ -151,6 +151,25 @@ elif args[0] == "ps":
         sys.exit(1)
 ''')
     fake_docker.chmod(0o755)
+    # Do not call real systemd on CI. Simulate the independent publisher and
+    # readback units, including failures before the existing bot is stopped.
+    fake_systemctl = tmp_path / "systemctl"
+    fake_systemctl.write_text(f"#!{sys.executable}\n" + '''
+import os, sys
+args = sys.argv[1:]
+failure = os.environ.get("DEPLOY_TEST_FAILURE")
+if args == ["show", "goblin-log-publisher.service", "-p", "ExecStart", "--value"]:
+    print("argv[]=publisher --require-complete ;" if failure != "old_publisher" else "argv[]=publisher ;")
+elif args == ["start", "goblin-log-publisher.service"]:
+    if failure == "publication":
+        sys.exit(75)
+elif args == ["start", "goblin-log-verify-active@alpaca_demo.service"]:
+    if failure == "readback":
+        sys.exit(1)
+else:
+    sys.exit(2)
+''')
+    fake_systemctl.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("DEPLOY_TEST_CALLS", str(calls))
     monkeypatch.setenv("DEPLOY_TEST_IMAGE", IMAGE)
@@ -185,7 +204,10 @@ def test_successful_release_only_controls_its_explicit_compose_project(deploymen
     assert calls.index(validate) < calls.index(stop) < calls.index(reset) < calls.index(startup)
 
 
-@pytest.mark.parametrize("failure", ["configuration", "pull", "owner", "log_validation"])
+@pytest.mark.parametrize("failure", [
+    "configuration", "pull", "owner", "log_validation",
+    "old_publisher", "publication", "readback",
+])
 def test_failed_preparation_leaves_existing_containers_and_release_untouched(deployment, failure):
     app_dir, run = deployment
     installed = app_dir / "docker-compose.alpaca.yml"
@@ -193,7 +215,9 @@ def test_failed_preparation_leaves_existing_containers_and_release_untouched(dep
     result, calls = run(failure=failure)
     assert result.returncode != 0
     assert installed.read_text() == "previous release"
-    assert not any(args[0] in {"stop", "update"} or "up" in args for args in calls)
+    assert not any(args[0] in {"stop", "update"} or "up" in args or "stop" in args
+                   for args in calls)
+    assert not any("reset" in args for args in calls)
 
 
 @pytest.mark.parametrize("failure", ["stop", "reset", "running", "ps"])
