@@ -236,6 +236,9 @@ def collect_remote(store: RemoteStore, sources=None, *, sandbox=False, require_c
                 continue
             capture.require_readonly_mount(archive)
         for generation in sorted(archive.iterdir()):
+            if generation.name == capture.RETENTION_TRASH:
+                capture.validate_retention_trash(generation)
+                continue
             if not re.fullmatch(rf"{broker}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{32}}", generation.name):
                 raise ValueError("Unexpected sealed generation")
             capture._safe_directory(generation)

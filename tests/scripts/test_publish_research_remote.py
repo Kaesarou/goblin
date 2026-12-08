@@ -212,7 +212,7 @@ def test_retention_requires_verified_remote_and_preserves_active(tmp_path, monke
     assert verifier.prune_verified(store, "etoro_demo", gen, root=root)
     assert not sealed.exists()
     assert (root / "logs" / "active.jsonl").read_bytes() == b"active"
-    assert not list((root / verifier.TRASH).iterdir())
+    assert not list((root / capture.ARCHIVE_NAME / verifier.TRASH).iterdir())
 
 
 def test_interrupted_retention_rechecks_remote_before_retry(tmp_path, monkeypatch):
@@ -242,10 +242,10 @@ def test_interrupted_retention_rechecks_remote_before_retry(tmp_path, monkeypatc
         interrupted.avoids_symlink_attacks = True
         with pytest.raises(OSError):
             verifier.prune_verified(store, "etoro_demo", gen, root=root)
-    assert len(list((root / verifier.TRASH).iterdir())) == 1
+    assert len(list((root / capture.ARCHIVE_NAME / verifier.TRASH).iterdir())) == 1
     monkeypatch.setattr(Path, "stat", fake_stat)
     assert verifier.prune_verified(store, "etoro_demo", gen, root=root)
-    assert not list((root / verifier.TRASH).iterdir())
+    assert not list((root / capture.ARCHIVE_NAME / verifier.TRASH).iterdir())
 
 
 def test_readonly_bind_root_is_explicit(tmp_path, monkeypatch):
@@ -279,7 +279,7 @@ def test_retention_preview_checks_local_and_remote_without_mutating(tmp_path, mo
     monkeypatch.setattr(verifier.os, "geteuid", lambda: 0)
     assert verifier.prune_verified(store, "etoro_demo", gen, root=root, apply=False)
     assert (root / capture.ARCHIVE_NAME / gen / "candles.jsonl").read_bytes() == b"0123456789"
-    assert not (root / verifier.TRASH).exists()
+    assert not (root / capture.ARCHIVE_NAME / verifier.TRASH).exists()
 
 
 @pytest.mark.parametrize("used,free,expected", [
@@ -388,3 +388,67 @@ def test_deployment_readback_rejects_omitted_active_file(tmp_path):
                    {**doc, "broker": "etoro_demo"}, immutable=False)
     with pytest.raises(ValueError, match="Incomplete active"):
         verifier.verify_active_local(store, "etoro_demo", root=root)
+
+
+def test_automatic_retention_requires_explicit_root_activation(tmp_path, monkeypatch):
+    from scripts import research_archive_maintenance as maintenance
+    from types import SimpleNamespace
+    marker = tmp_path / "enable"
+    assert maintenance.automatic_apply(marker) is False
+    marker.write_bytes(maintenance.ACTIVATION_CONTENT)
+    marker.chmod(0o600)
+    original = maintenance.os.fstat
+    def root_stat(fd):
+        st = original(fd)
+        return SimpleNamespace(st_uid=0, st_mode=st.st_mode, st_nlink=st.st_nlink)
+    monkeypatch.setattr(maintenance.os, "fstat", root_stat)
+    assert maintenance.automatic_apply(marker) is True
+    marker.chmod(0o644)
+    with pytest.raises(ValueError, match="activation"):
+        maintenance.automatic_apply(marker)
+    marker.chmod(0o600)
+    marker.write_text("invalid")
+    with pytest.raises(ValueError, match="activation"):
+        maintenance.automatic_apply(marker)
+    marker.unlink()
+    marker.symlink_to(tmp_path / "missing")
+    with pytest.raises(OSError):
+        maintenance.automatic_apply(marker)
+
+
+def test_publisher_does_not_publish_private_tombstones(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scripts import verify_research_remote as verifier
+    from scripts import research_archive_maintenance as maintenance
+    root, gen = source(tmp_path)
+    trash = root / capture.ARCHIVE_NAME / verifier.TRASH
+    trash.mkdir(mode=0o700)
+    original_stat = Path.stat
+    def root_stat(path, *args, **kwargs):
+        st = original_stat(path, *args, **kwargs)
+        if path == trash:
+            return SimpleNamespace(st_uid=0, st_mode=st.st_mode)
+        return st
+    monkeypatch.setattr(Path, "stat", root_stat)
+    tomb = trash / (gen + "--" + "b" * 40)
+    tomb.mkdir()
+    (tomb / "secret.jsonl").write_text("never republish tombstones")
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root})
+    assert remote.git_sha(b"never republish tombstones") not in api.blobs
+    assert maintenance.candidates(root, "etoro_demo") == [gen]
+    trash.chmod(0o755)
+    with pytest.raises(ValueError, match="Unsafe retention"):
+        remote.collect_remote(remote.RemoteStore(api), {"etoro_demo": root})
+
+
+def test_legacy_tombstone_is_not_automatically_removed(tmp_path):
+    from scripts import research_archive_maintenance as maintenance
+    from scripts import verify_research_remote as verifier
+    root, _ = source(tmp_path)
+    legacy = root / verifier.TRASH
+    legacy.mkdir()
+    (legacy / "unreviewed").write_text("preserve")
+    assert maintenance.maintain(lambda: object(), {"etoro_demo": root}, apply=True)
+    assert (legacy / "unreviewed").read_text() == "preserve"

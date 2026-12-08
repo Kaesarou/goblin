@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import stat
 from pathlib import Path, PurePosixPath
 
 if __package__:
@@ -25,7 +24,7 @@ else:
     import publish_research_remote as remote
 
 HEX = re.compile(r"[0-9a-f]{64}")
-TRASH = ".research-verified-trash"
+TRASH = capture.RETENTION_TRASH
 
 
 def _digest(value):
@@ -175,15 +174,17 @@ def prune_verified(store, broker, generation, *, root=None, apply=True):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         archive = root / capture.ARCHIVE_NAME
-        trash = root / TRASH
+        # A root-private tombstone within the spool permits atomic rename
+        # while systemd grants write access ONLY to the spool mount.
+        legacy = root / TRASH
+        if legacy.exists() or legacy.is_symlink():
+            raise ValueError("Legacy retention tombstones require manual recovery")
+        trash = archive / TRASH
         source = archive / generation
         tombstone = trash / f"{generation}--{manifest_sha}"
         capture._safe_directory(archive)
         if trash.exists() or trash.is_symlink():
-            capture._safe_directory(trash)
-            mode = trash.stat()
-            if mode.st_uid != 0 or stat.S_IMODE(mode.st_mode) != 0o700:
-                raise ValueError("Unsafe retention tombstone directory")
+            capture.validate_retention_trash(trash)
         # A tombstone bound to a different manifest must never be ignored.
         if trash.exists() and any(p.name.startswith(generation + "--") and p != tombstone
                                   for p in trash.iterdir()):
@@ -202,7 +203,7 @@ def prune_verified(store, broker, generation, *, root=None, apply=True):
                 return True
             if not trash.exists():
                 trash.mkdir(mode=0o700)
-                _sync(root)
+                _sync(archive)
             source.rename(tombstone)
             _sync(archive)
             _sync(trash)

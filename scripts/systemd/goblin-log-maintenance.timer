@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Goblin archive integrity and disk pressure every 30 minutes
+
+[Timer]
+OnCalendar=*-*-* *:15/30:00
+Persistent=true
+RandomizedDelaySec=30
+Unit=goblin-log-maintenance.service
+
+[Install]
+WantedBy=timers.target

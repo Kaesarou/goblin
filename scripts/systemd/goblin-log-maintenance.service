@@ -1,0 +1,33 @@
+[Unit]
+Description=Verify and maintain sealed Goblin DEMO research archives
+After=network-online.target goblin-log-publisher.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/
+LoadCredential=github-token:/etc/goblin-log-publisher/github-token
+ExecStart=/usr/bin/python3 /opt/goblin-log-publisher/research_archive_maintenance.py --credential-file %d/github-token --automatic
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER
+# The source and tombstone are inside the same writable spool mount.
+# Active logs, databases, runtime state and broker config remain read-only.
+ReadWritePaths=-/opt/goblin/data/.research-archive
+ReadWritePaths=-/opt/goblin-alpaca/data/.research-archive
+InaccessiblePaths=-/opt/goblin/.env
+InaccessiblePaths=-/opt/goblin-alpaca/.env
+MemoryMax=512M
+CPUQuota=50%
+TimeoutStartSec=25min

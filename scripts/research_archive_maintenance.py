@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,23 @@ WARN_PERCENT = 70
 BLOCK_PERCENT = 85
 MAX_PER_BROKER = 1
 TARGET_AGE_HOURS = 24
+ACTIVATION = Path("/etc/goblin-log-publisher/enable-verified-retention")
+ACTIVATION_CONTENT = b"GOBLIN_ENABLE_VERIFIED_RETENTION_V1\n"
+
+
+def automatic_apply(path=ACTIVATION):
+    """No scheduled deletion without an explicit root-owned activation file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or handle.read(128) != ACTIVATION_CONTENT):
+            raise ValueError("Invalid automatic retention activation file")
+    return True
 
 
 def disk_status(path):
@@ -53,12 +71,19 @@ def candidates(root, broker):
     capture._safe_directory(root)
     result = set()
     archive = root / capture.ARCHIVE_NAME
-    trash = root / verifier.TRASH
+    legacy = root / verifier.TRASH
+    if legacy.exists() or legacy.is_symlink():
+        raise ValueError("Legacy retention tombstones require manual recovery")
+    trash = archive / verifier.TRASH
+    if trash.exists() or trash.is_symlink():
+        capture.validate_retention_trash(trash)
     for directory, tombstones in ((archive, False), (trash, True)):
         if not directory.exists() and not directory.is_symlink():
             continue
         capture._safe_directory(directory)
         for path in directory.iterdir():
+            if not tombstones and path == trash:
+                continue
             capture._safe_directory(path)
             name = path.name
             if tombstones:
@@ -112,9 +137,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credential-file", type=Path)
     parser.add_argument("--check-disk", action="store_true", help="Only report disk pressure")
-    parser.add_argument("--apply", action="store_true", help="Explicitly allow verified sealed retention")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="Explicitly allow verified sealed retention")
+    mode.add_argument("--automatic", action="store_true", help="Apply only with root-owned activation file")
     args = parser.parse_args()
-    if args.check_disk and args.apply:
+    if args.check_disk and (args.apply or args.automatic):
         parser.error("--check-disk cannot delete anything")
     if not args.check_disk and args.credential_file is None:
         parser.error("--credential-file is required for verification")
@@ -126,9 +153,11 @@ def main():
             return 75 if blocked else 0
         if os.geteuid() != 0:
             raise PermissionError("Retention requires the host administrator")
+        apply = args.apply or (args.automatic and automatic_apply())
+        print(f"GOBLIN_RESEARCH_RETENTION_MODE mode={'apply' if apply else 'preview'}", flush=True)
         token = args.credential_file.read_text().strip()
         failed = maintain(lambda: remote.RemoteStore(remote.GitHub(token)),
-                          capture.SOURCES, apply=args.apply)
+                          capture.SOURCES, apply=apply)
         # Disk pressure must not prevent a verified cleanup or publication.
         blocked = report_disk(paths)
         return 1 if failed else 75 if blocked else 0

@@ -20,6 +20,7 @@ SOURCES = {
     "alpaca_demo": Path("/opt/goblin-alpaca/data"),
 }
 ARCHIVE_NAME = ".research-archive"
+RETENTION_TRASH = ".research-verified-trash"
 NAMESPACE = Path("research/v1")
 CHUNK_BYTES = 8 * 1024 * 1024
 
@@ -31,6 +32,13 @@ class SnapshotChanged(RuntimeError):
 def _safe_directory(path: Path) -> None:
     if path.resolve() != path.absolute() or not path.is_dir():
         raise ValueError("Unsafe or missing directory")
+
+
+def validate_retention_trash(path: Path) -> None:
+    _safe_directory(path)
+    info = path.lstat()
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("Unsafe retention tombstone directory")
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
@@ -185,6 +193,9 @@ def collect(store: Path, sources: dict[str, Path] = SOURCES) -> None:
         if archive.exists() or archive.is_symlink():
             _safe_directory(archive)
             for generation in sorted(archive.iterdir()):
+                if generation.name == RETENTION_TRASH:
+                    validate_retention_trash(generation)
+                    continue
                 if not re.fullmatch(rf"{broker}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{32}}", generation.name):
                     raise ValueError("Unexpected sealed generation")
                 _safe_directory(generation)

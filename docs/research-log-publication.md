@@ -171,3 +171,33 @@ the units without exposing the token, and exercise the real preflight.
 A missing spool is deliberately a deployment blocker on this initialized
 dual-broker host. No automatic root retention unit or timer is installed.
 This guard does not retroactively protect already-deployed release scripts.
+
+
+## Independent scheduled maintenance and opt-in retention
+
+The example `goblin-log-maintenance.service` is separate from the
+unprivileged publisher. It is root because local retention needs the
+deployment lock and ownership checks, but its systemd writable paths are
+limited to the two archive spools. It cannot write active logs, SQLite or
+runtime state. Broker .env files are inaccessible in the unit. Tombstones
+now live inside each spool at `.research-archive/.research-verified-trash`
+so atomic rename does not cross two systemd bind mounts. Both publishers
+skip only a root-owned 0700 tombstone directory. A pre-existing legacy
+sibling tombstone directory blocks maintenance: preserve it for explicit
+operator recovery, never automatically move or delete it.
+
+The example maintenance timer is offset 15 minutes from publication, and
+its service defaults to non-destructive preview. Scheduled removal remains
+disabled unless the administrator explicitly creates a regular root-owned
+0600 file at `/etc/goblin-log-publisher/enable-verified-retention` containing
+exactly `GOBLIN_ENABLE_VERIFIED_RETENTION_V1` followed by a newline.
+Invalid markers fail closed. Manual `--apply` still requires root.
+Do not create that file or enable either timer during initial validation.
+First verify a real sealed snapshot, run the maintenance unit in preview,
+then validate removal of one reviewed generation and inspect disk usage.
+Install and exercise the service's actual systemd mount namespace before
+activating retention. The journal warning is not yet a delivered external
+alert. During a prolonged remote outage, continue attempting publication
+and retain unverified data; new deployments are blocked. A running bot
+can still grow active journals, so a sustained outage needs operator
+intervention rather than a claim of unlimited autonomous storage.
