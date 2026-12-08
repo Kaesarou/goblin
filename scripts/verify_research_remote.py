@@ -120,9 +120,10 @@ def _check_local(path, doc, *, partial=False):
         raise ValueError("Local generation does not exactly match verified remote data")
 
 
-def prune_verified(store, broker, generation, *, root=None):
+def prune_verified(store, broker, generation, *, root=None, apply=True):
     """Explicit local deletion only after full remote and local verification.
 
+    With apply=False, perform the same checks without modifying the spool.
     The host deployment lock prevents concurrent rotation. A private
     tombstone makes a partially interrupted rmtree safely retryable.
     """
@@ -147,6 +148,10 @@ def prune_verified(store, broker, generation, *, root=None):
             mode = trash.stat()
             if mode.st_uid != 0 or stat.S_IMODE(mode.st_mode) != 0o700:
                 raise ValueError("Unsafe retention tombstone directory")
+        # A tombstone bound to a different manifest must never be ignored.
+        if trash.exists() and any(p.name.startswith(generation + "--") and p != tombstone
+                                  for p in trash.iterdir()):
+            raise ValueError("Conflicting retention tombstone manifest")
         if source.exists() or source.is_symlink():
             if tombstone.exists() or tombstone.is_symlink():
                 raise ValueError("Conflicting local generations")
@@ -157,6 +162,8 @@ def prune_verified(store, broker, generation, *, root=None):
             store.refresh()
             if store.head != head:
                 raise RuntimeError("Remote main advanced; retry verification")
+            if not apply:
+                return True
             if not trash.exists():
                 trash.mkdir(mode=0o700)
                 _sync(root)
@@ -171,6 +178,8 @@ def prune_verified(store, broker, generation, *, root=None):
                 raise RuntimeError("Remote main advanced; retry verification")
         else:
             return False
+        if not apply:
+            return True
         if not shutil.rmtree.avoids_symlink_attacks:
             raise RuntimeError("Safe recursive removal unavailable")
         shutil.rmtree(tombstone)

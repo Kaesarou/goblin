@@ -266,3 +266,69 @@ def test_readonly_bind_root_is_explicit(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "_mounts", lambda: iter([(root, ["ro"]), (root / "nested", ["ro"])]))
     with pytest.raises(ValueError, match="mounted"):
         capture.snapshot_tree(root, HashOnly(), sealed=False, readonly_root_mount=True)
+
+
+def test_retention_preview_checks_local_and_remote_without_mutating(tmp_path, monkeypatch):
+    from scripts import verify_research_remote as verifier
+
+    root, gen = source(tmp_path)
+    (root.parent / ".deployment.lock").touch()
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root})
+    monkeypatch.setattr(verifier.os, "geteuid", lambda: 0)
+    assert verifier.prune_verified(store, "etoro_demo", gen, root=root, apply=False)
+    assert (root / capture.ARCHIVE_NAME / gen / "candles.jsonl").read_bytes() == b"0123456789"
+    assert not (root / verifier.TRASH).exists()
+
+
+@pytest.mark.parametrize("used,free,expected", [
+    (69, 31, "OK"), (70, 30, "WARN"), (84, 16, "WARN"),
+    (85, 15, "BLOCK"), (10, 4, "BLOCK"),
+])
+def test_maintenance_disk_thresholds(monkeypatch, used, free, expected):
+    from scripts import research_archive_maintenance as maintenance
+    from types import SimpleNamespace
+    monkeypatch.setattr(maintenance.os, "statvfs", lambda _: SimpleNamespace(
+        f_blocks=used + free, f_bfree=free, f_bavail=free, f_frsize=1024**3))
+    assert maintenance.disk_status(Path("/"))[0] == expected
+
+
+def test_maintenance_outage_and_preview_preserve_sources(tmp_path, monkeypatch):
+    from scripts import research_archive_maintenance as maintenance
+    from scripts import verify_research_remote as verifier
+    root, gen = source(tmp_path)
+    (root.parent / ".deployment.lock").touch()
+    active = root / "logs" / "active.jsonl"
+    active.write_text("active")
+    monkeypatch.setattr(verifier.os, "geteuid", lambda: 0)
+    api = FakeGitHub()
+    factory = lambda: remote.RemoteStore(api)
+    assert maintenance.maintain(factory, {"etoro_demo": root}, apply=True)
+    sealed = root / capture.ARCHIVE_NAME / gen
+    assert sealed.exists()
+    remote.collect_remote(factory(), {"etoro_demo": root})
+    assert not maintenance.maintain(factory, {"etoro_demo": root})
+    assert sealed.exists()
+    api.private = False
+    assert maintenance.maintain(factory, {"etoro_demo": root}, apply=True)
+    assert sealed.exists()
+    api.private = True
+    assert not maintenance.maintain(factory, {"etoro_demo": root}, apply=True)
+    assert not sealed.exists()
+    assert active.read_text() == "active"
+
+
+def test_maintenance_bounded_oldest_first(tmp_path, monkeypatch):
+    from scripts import research_archive_maintenance as maintenance
+    from scripts import verify_research_remote as verifier
+    root, gen = source(tmp_path)
+    older = "etoro_demo-20261207T100000Z-" + "b" * 32
+    (root / capture.ARCHIVE_NAME / older).mkdir()
+    calls = []
+    def verify(store, broker, generation, *, root, apply):
+        calls.append((broker, generation, apply))
+        return True
+    monkeypatch.setattr(verifier, "prune_verified", verify)
+    assert not maintenance.maintain(lambda: object(), {"etoro_demo": root})
+    assert calls == [("etoro_demo", older, False)]

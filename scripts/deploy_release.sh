@@ -76,7 +76,7 @@ docker compose \
 # Refuse an additional image download or runtime rotation if host storage
 # falls below the reserve. Existing service remains running at these checks.
 check_disk_reserve() {
-  if ! df -Pk -- "$app_dir" | awk 'NR == 2 { seen=1; if ($4 >= 5242880 && $5+0 < 85) ok=1 } END { exit !(seen && ok) }'; then
+  if ! df -Pk -- "$app_dir" | awk 'NR == 2 { seen=1; if ($5+0 >= 70) print "GOBLIN_RESEARCH_DISK_WARNING usage=" $5 > "/dev/stderr"; if ($4 >= 5242880 && $5+0 < 85) ok=1 } END { exit !(seen && ok) }'; then
     printf 'Refusing deployment: require at least 5 GiB available and less than 85%% disk usage\n' >&2
     exit 75
   fi

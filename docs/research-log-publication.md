@@ -115,3 +115,33 @@ on these trees or access to the data root, SQLite files or broker .env.
 Before publication use a transient systemd unit with identical read-only
 mounts and verify both source readability and original-path denial.
 A host integration test remains required; CI uses simulated mounts.
+
+
+## Bounded host maintenance (manual validation only)
+
+Install `research_archive_maintenance.py` with the publisher modules. The
+default maintenance invocation is a non-destructive full remote and local
+verification under the deployment lock. It processes at most the oldest
+sealed generation (including interrupted retention tombstones) per broker
+per invocation, with a fresh remote request budget for each generation.
+No active log is eligible. The optional `--apply` permits immediate removal
+only after successful verification; it is NOT enabled by a unit or timer.
+A missing remote archive, changed local data, lock contention, private repo
+failure or exhausted API budget is reported and preserves that generation.
+
+```bash
+python3 research_archive_maintenance.py --check-disk
+python3 research_archive_maintenance.py --credential-file /etc/goblin-log-publisher/github-token
+```
+
+Disk pressure is reported at 70% usage, and blocked at 85% or less than 5 GiB
+available. Disk-pressure blocking concerns new deployments, never a request
+to kill either running bot; maintenance can still perform verified cleanup.
+A sealed generation older than 24h is a conservative backlog warning, not
+proof that remote verification took place 24h ago. The target is removal
+within 24h after verification; failures, API limits and a sustained outage
+override the target and must be investigated without deleting unverified
+evidence. The bounded maintenance cycle is not a hard storage guarantee.
+Do not enable unattended publication or automatic retention until a real
+sealed readback, retention preview, isolation and operational recovery have
+been validated. No automated timer is activated by this change.
