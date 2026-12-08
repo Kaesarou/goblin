@@ -392,15 +392,19 @@ def test_deployment_readback_rejects_omitted_active_file(tmp_path):
 
 def test_automatic_retention_requires_explicit_root_activation(tmp_path, monkeypatch):
     from scripts import research_archive_maintenance as maintenance
-    from types import SimpleNamespace
     marker = tmp_path / "enable"
     assert maintenance.automatic_apply(marker) is False
     marker.write_bytes(maintenance.ACTIVATION_CONTENT)
     marker.chmod(0o600)
     original = maintenance.os.fstat
+    marker_stat = marker.stat()
     def root_stat(fd):
         st = original(fd)
-        return SimpleNamespace(st_uid=0, st_mode=st.st_mode, st_nlink=st.st_nlink)
+        if (st.st_dev, st.st_ino) != (marker_stat.st_dev, marker_stat.st_ino):
+            return st
+        values = list(st)
+        values[4] = 0  # st_uid, preserve the complete stat_result interface
+        return maintenance.os.stat_result(values)
     monkeypatch.setattr(maintenance.os, "fstat", root_stat)
     assert maintenance.automatic_apply(marker) is True
     marker.chmod(0o644)
