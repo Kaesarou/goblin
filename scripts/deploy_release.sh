@@ -92,6 +92,24 @@ prepared_compose() {
 
 # Validate using the incoming image and actual .env before stopping the old bot.
 prepared_compose run --rm --no-deps --entrypoint python goblin -m scripts.prepare_deployment_logs validate --broker etoro_demo
+# Publication must succeed BEFORE stopping the old runtime. A partial batch
+# or an outdated unit is not a successful archival preflight.
+check_research_archive() {
+  local broker="$1"
+  local publisher_command
+  publisher_command="$(systemctl show goblin-log-publisher.service -p ExecStart --value)" || return 75
+  if ! grep -Eq -- '(^|[[:space:]])--require-complete([[:space:];]|$)' <<< "$publisher_command"; then
+    printf 'Refusing deployment: install the reviewed complete-publication unit first\n' >&2
+    return 75
+  fi
+  if ! systemctl start goblin-log-publisher.service || \
+     ! systemctl start "goblin-log-verify-active@${broker}.service"; then
+    printf 'Refusing deployment: remote research archival preflight failed\n' >&2
+    return 75
+  fi
+}
+check_research_archive etoro_demo
+check_disk_reserve
 prepared_compose stop --timeout 120 goblin
 running="$(docker ps --filter 'name=^/goblin-bot$' --format '{{.Names}}')"
 if [[ -n "$running" ]]; then

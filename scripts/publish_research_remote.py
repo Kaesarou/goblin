@@ -210,7 +210,7 @@ class RemoteStore:
         self.pending.clear()
 
 
-def collect_remote(store: RemoteStore, sources=None, *, sandbox=False):
+def collect_remote(store: RemoteStore, sources=None, *, sandbox=False, require_complete=False):
     if sources is None:
         sources = SANDBOX_SOURCES if sandbox else capture.SOURCES
     if sandbox and sources != SANDBOX_SOURCES:
@@ -256,7 +256,11 @@ def collect_remote(store: RemoteStore, sources=None, *, sandbox=False):
             try:
                 doc = capture.snapshot_tree(logs, store, sealed=False, readonly_root_mount=sandbox)
             except (FileNotFoundError, capture.SnapshotChanged):
+                if require_complete:
+                    raise
                 continue
+            if require_complete and doc["omitted_unstable_files"]:
+                raise capture.SnapshotChanged("Active snapshot omitted unstable files")
         else:
             doc = {"schema": 1, "state": "absent", "files": {}}
         store.manifest(path, {**doc, "broker": broker}, immutable=False)
@@ -268,6 +272,8 @@ def main() -> int:
     parser.add_argument("--credential-file", required=True, type=Path)
     parser.add_argument("--lock-file", required=True, type=Path)
     parser.add_argument("--sandbox-sources", action="store_true")
+    parser.add_argument("--require-complete", action="store_true",
+                        help="Return failure for incomplete publication or unstable snapshots")
     args = parser.parse_args()
     fd = None
     try:
@@ -275,10 +281,10 @@ def main() -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         api = GitHub(args.credential_file.read_text().strip())
         store = RemoteStore(api)
-        collect_remote(store, sandbox=args.sandbox_sources)
+        collect_remote(store, sandbox=args.sandbox_sources, require_complete=args.require_complete)
     except WorkBudget:
         print("GOBLIN_RESEARCH_PUBLICATION_PARTIAL retry_next_cycle=true", flush=True)
-        return 0
+        return 75 if args.require_complete else 0
     except Exception as exc:
         # Never print token, raw payloads, or HTTP response bodies.
         status = f" status={exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""

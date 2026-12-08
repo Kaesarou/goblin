@@ -145,3 +145,29 @@ evidence. The bounded maintenance cycle is not a hard storage guarantee.
 Do not enable unattended publication or automatic retention until a real
 sealed readback, retention preview, isolation and operational recovery have
 been validated. No automated timer is activated by this change.
+
+
+## Fail-closed deployment archival preflight
+
+The reviewed publisher unit uses `--require-complete`: a bounded partial
+batch returns 75 instead of reporting successful completion, and an active
+snapshot with omitted unstable files fails. A later manual or timer cycle
+can resume committed blocks. Before either broker's existing service is
+stopped, its deployment script requires the reviewed unit, starts the
+publisher synchronously, then starts the broker-specific
+`goblin-log-verify-active@.service` for full remote readback. The latter
+checks zero omissions, the current local log-root identity, the pre-existing
+same-filesystem archive spool, repository privacy and an unchanged remote
+head. No credential is passed through the deployment shell. A missing unit,
+authorization failure, partial batch, readback failure or insufficient disk
+prevents stopping the old service. A preflight is provisional evidence, not
+a seal of the final bytes written before stop; atomic local rotation retains
+those final bytes for later sealed publication.
+
+Before promotion, install the exact reviewed Python modules and both service
+units on the VPS, provision the two initialized archive spools with the
+publisher's read/traverse ACLs, verify the SSH deployment account can start
+the units without exposing the token, and exercise the real preflight.
+A missing spool is deliberately a deployment blocker on this initialized
+dual-broker host. No automatic root retention unit or timer is installed.
+This guard does not retroactively protect already-deployed release scripts.

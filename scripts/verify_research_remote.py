@@ -94,6 +94,42 @@ def verify_remote(store, broker, generation=None):
     return doc, manifest_sha, head
 
 
+def verify_active_local(store, broker, *, root=None):
+    """Deployment preflight, read-only; the caller must serialize rotation.
+
+    Require a complete provisional readback of the current local log
+    directory. This is not a seal: append-only writers can continue after
+    verification and the deployment must still rotate the complete tree.
+    """
+    _generation(broker, None)
+    root = capture.SOURCES[broker] if root is None else root
+    capture._safe_directory(root)
+    logs = root / "logs"
+    archive = root / capture.ARCHIVE_NAME
+    capture._safe_directory(logs)
+    # Provision the spool before deployment so the publisher can read newly
+    # rotated directories. Do not silently create it with wrong ACLs.
+    capture._safe_directory(archive)
+    before = logs.stat()
+    if archive.stat().st_dev != before.st_dev:
+        raise ValueError("Archive and logs must share a filesystem")
+    doc, manifest_sha, head = verify_remote(store, broker)
+    if doc.get("omitted_unstable_files") != []:
+        raise ValueError("Incomplete active manifest")
+    after = logs.stat()
+    identity = f"{after.st_dev}:{after.st_ino}"
+    if ((before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+            or doc.get("source_identity") != identity):
+        raise ValueError("Active manifest belongs to a different generation")
+    if not doc["files"] and any(logs.iterdir()):
+        raise ValueError("Empty remote manifest for nonempty active logs")
+    store._check_private()
+    store.refresh()
+    if store.head != head:
+        raise RuntimeError("Remote main advanced; retry preflight")
+    return doc, manifest_sha, head
+
+
 class HashOnly:
     def put_chunk(self, data):
         return hashlib.sha256(data).hexdigest()
@@ -196,18 +232,25 @@ def main():
     selector = parser.add_mutually_exclusive_group(required=True)
     selector.add_argument("--active", action="store_true")
     selector.add_argument("--generation")
+    parser.add_argument("--require-local-active", action="store_true",
+                        help="Require a complete active snapshot of the current local generation")
     parser.add_argument("--apply", action="store_true",
                         help="Explicitly purge one verified sealed generation locally")
     args = parser.parse_args()
     if args.active and args.apply:
         parser.error("Active snapshots cannot be purged")
+    if args.require_local_active and not args.active:
+        parser.error("--require-local-active requires --active")
     try:
         store = remote.RemoteStore(remote.GitHub(args.credential_file.read_text().strip()))
         if args.apply:
             deleted = prune_verified(store, args.broker, args.generation)
             print(f"GOBLIN_RESEARCH_RETENTION_OK removed={str(deleted).lower()}")
         else:
-            doc, manifest, head = verify_remote(store, args.broker, args.generation)
+            if args.require_local_active:
+                doc, manifest, head = verify_active_local(store, args.broker)
+            else:
+                doc, manifest, head = verify_remote(store, args.broker, args.generation)
             print(f"GOBLIN_RESEARCH_READBACK_OK broker={args.broker} state={doc['state']} "
                   f"files={len(doc['files'])} bytes={sum(x['size'] for x in doc['files'].values())} "
                   f"omitted={len(doc.get('omitted_unstable_files', []))} "

@@ -332,3 +332,59 @@ def test_maintenance_bounded_oldest_first(tmp_path, monkeypatch):
     monkeypatch.setattr(verifier, "prune_verified", verify)
     assert not maintenance.maintain(lambda: object(), {"etoro_demo": root})
     assert calls == [("etoro_demo", older, False)]
+
+
+def test_strict_publication_rejects_unstable_active(tmp_path, monkeypatch):
+    root, _ = source(tmp_path)
+    api = FakeGitHub()
+    original = capture.snapshot_tree
+    def unstable(path, store, **kwargs):
+        doc = original(path, store, **kwargs)
+        if not kwargs["sealed"]:
+            doc["omitted_unstable_files"] = ["unstable.jsonl"]
+        return doc
+    monkeypatch.setattr(capture, "snapshot_tree", unstable)
+    with pytest.raises(capture.SnapshotChanged):
+        remote.collect_remote(remote.RemoteStore(api), {"etoro_demo": root}, require_complete=True)
+    assert remote.RemoteStore(api).entry(remote.PREFIX + "etoro_demo/active/manifest.json") is None
+
+
+def test_strict_work_budget_is_not_success(tmp_path, monkeypatch):
+    import sys
+    token = tmp_path / "credential"
+    token.write_text("test")
+    monkeypatch.setattr(remote, "GitHub", lambda token: FakeGitHub())
+    def exhausted(*args, **kwargs):
+        raise remote.WorkBudget("synthetic")
+    monkeypatch.setattr(remote, "collect_remote", exhausted)
+    monkeypatch.setattr(sys, "argv", ["publisher", "--credential-file", str(token),
+                                     "--lock-file", str(tmp_path / "lock"), "--require-complete"])
+    assert remote.main() == 75
+
+
+def test_deployment_readback_requires_current_active_generation(tmp_path):
+    from scripts import verify_research_remote as verifier
+    root, _ = source(tmp_path)
+    (root / "logs" / "active.jsonl").write_text("active")
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root}, require_complete=True)
+    doc, _, _ = verifier.verify_active_local(store, "etoro_demo", root=root)
+    assert doc["state"] == "provisional"
+    (root / "logs").rename(root / "previous")
+    (root / "logs").mkdir()
+    with pytest.raises(ValueError, match="different generation"):
+        verifier.verify_active_local(store, "etoro_demo", root=root)
+
+
+def test_deployment_readback_rejects_omitted_active_file(tmp_path):
+    from scripts import verify_research_remote as verifier
+    root, _ = source(tmp_path)
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    doc = capture.snapshot_tree(root / "logs", store, sealed=False)
+    doc["omitted_unstable_files"] = ["unstable.jsonl"]
+    store.manifest(remote.PREFIX + "etoro_demo/active/manifest.json",
+                   {**doc, "broker": "etoro_demo"}, immutable=False)
+    with pytest.raises(ValueError, match="Incomplete active"):
+        verifier.verify_active_local(store, "etoro_demo", root=root)
