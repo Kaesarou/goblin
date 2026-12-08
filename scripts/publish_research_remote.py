@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -30,10 +31,19 @@ MAX_RESPONSE = 24 * 1024 * 1024
 MAX_BLOB_WRITES = 48
 MAX_REQUESTS = 600
 BATCH_SIZE = 12
+READBACK_DELAYS = (0, 1, 2, 4, 8)
 
 
 class WorkBudget(RuntimeError):
     """Continue from committed content-addressed blocks next cycle."""
+
+
+class ReadbackError(RuntimeError):
+    """Fixed diagnostic codes only; never include a path, payload or credential."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -77,6 +87,7 @@ class GitHub:
                 "X-GitHub-Api-Version": "2022-11-28",
                 "Content-Type": "application/json",
                 "User-Agent": "goblin-research-publisher",
+                "Cache-Control": "no-cache",
             },
         )
         with self.opener.open(request, timeout=60) as response:
@@ -200,14 +211,35 @@ class RemoteStore:
         })
         new_head = checked_sha(commit["sha"])
         # If another writer advanced main, a non-fast-forward is rejected.
-        self.api.request("PATCH", "/git/refs/heads/main", {"sha": new_head, "force": False})
-        self.refresh()
-        if self.head != new_head:
-            raise RuntimeError("Remote head changed during readback")
-        for path, sha in pending.items():
-            if self.entry(path) != sha:
-                raise RuntimeError("Published object not found at remote head")
+        previous_head = self.head
+        result = self.api.request("PATCH", "/git/refs/heads/main", {"sha": new_head, "force": False})
+        if checked_sha(result["object"]["sha"]) != new_head:
+            raise ReadbackError("PATCH_HEAD_MISMATCH")
+        self._confirm_publication(previous_head, new_head, pending)
         self.pending.clear()
+
+    def _confirm_publication(self, previous_head, expected_head, pending):
+        # A successful PATCH can be followed by a stale GET of the ref or
+        # tree. Retry only reads, never recreate the commit or force a ref.
+        # An unrelated head is a competing writer, not a visibility delay.
+        reason = "HEAD_NOT_VISIBLE"
+        for attempt, delay in enumerate(READBACK_DELAYS, start=1):
+            if delay:
+                time.sleep(delay)
+            self._check_private()
+            self.refresh()
+            if self.head == previous_head and self.head != expected_head:
+                reason = "HEAD_NOT_VISIBLE"
+            elif self.head != expected_head:
+                raise ReadbackError("UNEXPECTED_REMOTE_HEAD")
+            elif any(self.entry(path) != sha for path, sha in pending.items()):
+                reason = "OBJECT_NOT_VISIBLE"
+            else:
+                if attempt > 1:
+                    print(f"GOBLIN_RESEARCH_READBACK_RECOVERED attempts={attempt}", flush=True)
+                return
+            print(f"GOBLIN_RESEARCH_READBACK_RETRY reason={reason} attempt={attempt}", flush=True)
+        raise ReadbackError(reason)
 
 
 def collect_remote(store: RemoteStore, sources=None, *, sandbox=False, require_complete=False):
@@ -288,6 +320,9 @@ def main() -> int:
     except WorkBudget:
         print("GOBLIN_RESEARCH_PUBLICATION_PARTIAL retry_next_cycle=true", flush=True)
         return 75 if args.require_complete else 0
+    except ReadbackError as exc:
+        print(f"GOBLIN_RESEARCH_PUBLICATION_FAILED type=ReadbackError reason={exc.code}", flush=True)
+        return 1
     except Exception as exc:
         # Never print token, raw payloads, or HTTP response bodies.
         status = f" status={exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
