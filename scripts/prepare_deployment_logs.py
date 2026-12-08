@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import shutil
 from datetime import datetime, timezone
 from uuid import uuid4
 from pathlib import Path
@@ -144,10 +145,18 @@ def reset_deployment_logs(settings: Settings, data_root: Path = DATA_ROOT) -> Pa
         destination = archive / f"{settings.broker}-{timestamp}-{uuid4().hex}"
         if destination.exists() or destination.is_symlink():
             raise FileExistsError("Archive generation already exists")
+        original = logs.stat()
         logs.rename(destination)
         _sync_directory(archive)
         _sync_directory(data_root)
         logs.mkdir(mode=0o700)
+        created = logs.stat()
+        if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+            os.chown(logs, original.st_uid, original.st_gid)
+        # Preserve directory permissions and supported Linux extended attributes,
+        # including a configured default ACL for the independent publisher.
+        shutil.copystat(destination, logs, follow_symlinks=False)
+        _sync_directory(logs)
         _sync_directory(data_root)
         if any(logs.iterdir()):
             raise RuntimeError("Logs directory is not empty after rotation")

@@ -117,6 +117,12 @@ def _read_file(path: Path, store: Path, sealed: bool) -> dict:
 def snapshot_tree(source: Path, store: Path, *, sealed: bool) -> dict:
     _safe_directory(source)
     root_stat = source.stat()
+    # Reject nested mounts as well as symlinks, including same-device bind mounts.
+    with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as handle:
+        for line in handle:
+            mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split()[4]))
+            if mount.is_relative_to(source):
+                raise ValueError("Refusing mounted log tree")
     files = {}
     omitted = []
 
@@ -215,8 +221,11 @@ def publish(repo: Path) -> None:
     repo = repo.absolute()
     _safe_directory(repo)
     _safe_directory(repo / ".git")
-    if _git(repo, "remote", "get-url", "origin").decode().strip() not in REMOTE_URLS:
-        raise ValueError("Refusing unexpected Git repository")
+    for args in (("remote", "get-url", "--all", "origin"),
+                 ("remote", "get-url", "--push", "--all", "origin")):
+        urls = _git(repo, *args).decode().splitlines()
+        if len(urls) != 1 or urls[0] not in REMOTE_URLS:
+            raise ValueError("Refusing unexpected Git repository or push destination")
     if _git(repo, "branch", "--show-current").decode().strip() != "main":
         raise ValueError("Publisher requires main")
     lock = os.open(repo / ".git" / "goblin-publisher.lock",

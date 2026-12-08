@@ -49,3 +49,34 @@ readback, disk usage, and a retention protocol are reviewed.
 If a push fails, the local commit remains; subsequent runs can retry.
 Concurrent writers/divergent history fail closed without force push.
 Use a dedicated clone; do not make manual changes inside its worktree.
+
+## Restore and integrity verification
+
+From a clean checkout of the private log repository:
+
+```bash
+python3 restore_research_snapshot.py \
+  --store /path/to/goblin-logs/research/v1 \
+  --manifest /path/to/goblin-logs/research/v1/etoro_demo/sealed/GENERATION/manifest.json \
+  --output /path/to/new-restored-generation
+```
+
+The output must not already exist. Restore verifies every chunk, file length
+and whole-file digest before exposing the output directory. Provisional
+snapshots require an explicit `--allow-provisional` flag; this does not repair
+or validate incomplete gzip or JSONL tails.
+
+## VPS permissions and activation gates
+
+The example unit is deliberately **not** installed by the deployment workflow.
+On the VPS, provision the dedicated service account and its SSH key, and grant
+read/traverse ACLs only to the two log directories and their archive spools
+(including defaults for newly created logs), plus access to traverse their
+parents. The archive spool itself is created with mode 0700 unless already
+provisioned; the service account must receive explicit read/traverse rights.
+Do not pre-create a spool in a fresh uninitialized Alpaca data directory.
+Rotation preserves the previous logs directory's permissions, owner and
+supported extended attributes. Verify permissions with a real service-account
+read before activation. Never grant the publisher access to broker .env or
+SQLite files. No service-account configuration, SSH key, or retention policy
+is assumed to have been installed by this PR.

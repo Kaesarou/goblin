@@ -194,3 +194,12 @@ def test_hardlinked_log_entry_is_refused(storage):
         reset_deployment_logs(Settings(_env_file=None), root)
     assert (logs / "hardlink").exists()
     assert (root / "goblin.sqlite").read_bytes() == b"persistent state"
+
+
+def test_rotation_preserves_log_directory_mode(storage):
+    import stat
+
+    root, logs = storage
+    logs.chmod(0o750)
+    reset_deployment_logs(Settings(_env_file=None), root)
+    assert stat.S_IMODE(logs.stat().st_mode) == 0o750
