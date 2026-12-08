@@ -21,6 +21,10 @@ else:
 
 API = "https://api.github.com/repos/Kaesarou/goblin-logs"
 PREFIX = "research/v1/"
+SANDBOX_SOURCES = {
+    broker: Path('/run/goblin-log-publisher/sources') / broker
+    for broker in capture.SOURCES
+}
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_RESPONSE = 24 * 1024 * 1024
 MAX_BLOB_WRITES = 48
@@ -206,20 +210,31 @@ class RemoteStore:
         self.pending.clear()
 
 
-def collect_remote(store: RemoteStore, sources=None):
+def collect_remote(store: RemoteStore, sources=None, *, sandbox=False):
     if sources is None:
-        sources = capture.SOURCES
+        sources = SANDBOX_SOURCES if sandbox else capture.SOURCES
+    if sandbox and sources != SANDBOX_SOURCES:
+        raise ValueError('Unexpected sandbox sources')
     # Prefer immutable generations across both brokers before live snapshots.
     for broker, root in sources.items():
         if broker not in capture.SOURCES:
             raise ValueError("Unsupported broker")
         if not root.exists():
+            if sandbox:
+                raise ValueError('Missing broker sandbox root')
             continue
         capture._safe_directory(root)
         archive = root / capture.ARCHIVE_NAME
         if not archive.exists() and not archive.is_symlink():
             continue
         capture._safe_directory(archive)
+        if sandbox:
+            # Optional bind source may be absent before the first rotation.
+            # An empty placeholder is not an archive and is never published.
+            mounted = any(mount == archive for mount, _ in capture._mounts())
+            if not mounted and not any(archive.iterdir()):
+                continue
+            capture.require_readonly_mount(archive)
         for generation in sorted(archive.iterdir()):
             if not re.fullmatch(rf"{broker}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{32}}", generation.name):
                 raise ValueError("Unexpected sealed generation")
@@ -235,9 +250,11 @@ def collect_remote(store: RemoteStore, sources=None):
             continue
         logs = root / "logs"
         path = PREFIX + f"{broker}/active/manifest.json"
+        if sandbox:
+            capture.require_readonly_mount(logs)
         if logs.exists() or logs.is_symlink():
             try:
-                doc = capture.snapshot_tree(logs, store, sealed=False)
+                doc = capture.snapshot_tree(logs, store, sealed=False, readonly_root_mount=sandbox)
             except (FileNotFoundError, capture.SnapshotChanged):
                 continue
         else:
@@ -250,6 +267,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credential-file", required=True, type=Path)
     parser.add_argument("--lock-file", required=True, type=Path)
+    parser.add_argument("--sandbox-sources", action="store_true")
     args = parser.parse_args()
     fd = None
     try:
@@ -257,7 +275,7 @@ def main() -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         api = GitHub(args.credential_file.read_text().strip())
         store = RemoteStore(api)
-        collect_remote(store)
+        collect_remote(store, sandbox=args.sandbox_sources)
     except WorkBudget:
         print("GOBLIN_RESEARCH_PUBLICATION_PARTIAL retry_next_cycle=true", flush=True)
         return 0

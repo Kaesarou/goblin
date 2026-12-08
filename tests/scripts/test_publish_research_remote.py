@@ -246,3 +246,23 @@ def test_interrupted_retention_rechecks_remote_before_retry(tmp_path, monkeypatc
     monkeypatch.setattr(Path, "stat", fake_stat)
     assert verifier.prune_verified(store, "etoro_demo", gen, root=root)
     assert not list((root / verifier.TRASH).iterdir())
+
+
+def test_readonly_bind_root_is_explicit(tmp_path, monkeypatch):
+    root = tmp_path / "logs"
+    root.mkdir()
+    (root / "log.jsonl").write_text("sample")
+    class HashOnly:
+        def put_chunk(self, data):
+            return hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(capture, "_mounts", lambda: iter([(root, ["ro"])]))
+    with pytest.raises(ValueError, match="mounted"):
+        capture.snapshot_tree(root, HashOnly(), sealed=False)
+    doc = capture.snapshot_tree(root, HashOnly(), sealed=False, readonly_root_mount=True)
+    assert doc["files"]["log.jsonl"]["size"] == 6
+    monkeypatch.setattr(capture, "_mounts", lambda: iter([(root, ["rw"])]))
+    with pytest.raises(ValueError, match="read-only"):
+        capture.snapshot_tree(root, HashOnly(), sealed=False, readonly_root_mount=True)
+    monkeypatch.setattr(capture, "_mounts", lambda: iter([(root, ["ro"]), (root / "nested", ["ro"])]))
+    with pytest.raises(ValueError, match="mounted"):
+        capture.snapshot_tree(root, HashOnly(), sealed=False, readonly_root_mount=True)

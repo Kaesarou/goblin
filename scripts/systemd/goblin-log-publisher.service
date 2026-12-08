@@ -9,8 +9,14 @@ User=goblin-log-publisher
 Group=goblin-log-publisher
 RuntimeDirectory=goblin-log-publisher
 RuntimeDirectoryMode=0700
+# Expose only log subtrees, never the broker data directory or .env.
+BindReadOnlyPaths=/opt/goblin/data/logs:/run/goblin-log-publisher/sources/etoro_demo/logs
+BindReadOnlyPaths=/opt/goblin-alpaca/data/logs:/run/goblin-log-publisher/sources/alpaca_demo/logs
+BindReadOnlyPaths=-/opt/goblin/data/.research-archive:/run/goblin-log-publisher/sources/etoro_demo/.research-archive
+BindReadOnlyPaths=-/opt/goblin-alpaca/data/.research-archive:/run/goblin-log-publisher/sources/alpaca_demo/.research-archive
+WorkingDirectory=/
 LoadCredential=github-token:/etc/goblin-log-publisher/github-token
-ExecStart=/usr/bin/python3 /opt/goblin-log-publisher/publish_research_logs.py --credential-file %d/github-token --lock-file /run/goblin-log-publisher/publisher.lock
+ExecStart=/usr/bin/python3 /opt/goblin-log-publisher/publish_research_logs.py --credential-file %d/github-token --lock-file /run/goblin-log-publisher/publisher.lock --sandbox-sources
 UMask=0077
 Nice=10
 IOSchedulingClass=idle

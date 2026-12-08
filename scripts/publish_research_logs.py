@@ -108,15 +108,33 @@ def _read_file(path: Path, store, sealed: bool) -> dict:
         }
 
 
-def snapshot_tree(source: Path, store, *, sealed: bool) -> dict:
-    _safe_directory(source)
-    root_stat = source.stat()
-    # Reject nested mounts as well as symlinks, including same-device bind mounts.
+def _mounts():
     with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as handle:
         for line in handle:
-            mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), line.split()[4]))
-            if mount.is_relative_to(source):
-                raise ValueError("Refusing mounted log tree")
+            fields = line.split()
+            mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
+            yield mount, fields[5].split(",")
+
+
+def require_readonly_mount(path: Path) -> None:
+    _safe_directory(path)
+    matches = [options for mount, options in _mounts() if mount == path]
+    if len(matches) != 1 or "ro" not in matches[0]:
+        raise ValueError("Expected a dedicated read-only service bind mount")
+
+
+def snapshot_tree(source: Path, store, *, sealed: bool, readonly_root_mount=False) -> dict:
+    _safe_directory(source)
+    root_stat = source.stat()
+    if readonly_root_mount:
+        require_readonly_mount(source)
+    # Only the explicitly configured read-only service root is permitted.
+    # All nested mounts (including bind mounts) remain forbidden.
+    for mount, options in _mounts():
+        if mount.is_relative_to(source):
+            if readonly_root_mount and mount == source and "ro" in options:
+                continue
+            raise ValueError("Refusing mounted log tree")
     files = {}
     omitted = []
 

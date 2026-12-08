@@ -96,3 +96,22 @@ in that case retain the source and report the failure. No automatic
 retention or absolute disk-pressure guarantee is claimed yet. Before
 activation, test real publication/readback and define handling for
 sustained remote outages and growing active journals.
+
+## Isolated log mounts (replaces parent-directory traversal ACLs)
+
+Do not grant the service account traversal of either original data root.
+A named execute ACL on the root would expose world-readable SQLite,
+WAL/SHM and runtime metadata. Remove any such ACLs. The systemd unit
+bind-mounts only the two active log directories and optional sealed spools
+read-only at fixed private runtime paths. The original source parents
+remain inaccessible through normal DAC. The publisher requires the active
+paths to be actual read-only mounts and rejects nested mounts.
+
+The underlying log files still require read/traverse ACLs, including
+inheritance for newly created logs. On initialized broker data roots only,
+the host administrator may provision the archive spool with read/traverse
+ACL for the service account. Never grant the service account write rights
+on these trees or access to the data root, SQLite files or broker .env.
+Before publication use a transient systemd unit with identical read-only
+mounts and verify both source readability and original-path denial.
+A host integration test remains required; CI uses simulated mounts.
