@@ -4,7 +4,7 @@ import json
 import pytest
 
 from app.config.settings import Settings
-from scripts.prepare_deployment_logs import reset_deployment_logs, validate_log_directory
+from scripts.prepare_deployment_logs import ARCHIVE_NAME, reset_deployment_logs, validate_log_directory
 
 
 @pytest.fixture
@@ -37,8 +37,18 @@ def test_reset_only_logs_and_check_emptiness(storage, broker):
     assert (logs / ".hidden").exists()
     assert reset_deployment_logs(settings, root) == logs
     assert list(logs.iterdir()) == []
+    generations = list((root / ARCHIVE_NAME).iterdir())
+    assert len(generations) == 1
+    assert generations[0].name.startswith(broker + "-")
+    assert (generations[0] / ".hidden").read_text() == "old"
+    assert (generations[0] / "runs" / "manifest.json").read_text() == "old"
     assert all((root / name).read_bytes() == content for name, content in persistent.items())
     assert reset_deployment_logs(settings, root) == logs
+    assert list((root / ARCHIVE_NAME).iterdir()) == generations
+    (logs / "new").write_text("new generation")
+    reset_deployment_logs(settings, root)
+    assert len(list((root / ARCHIVE_NAME).iterdir())) == 2
+    assert (generations[0] / ".hidden").read_text() == "old"
 
 
 @pytest.mark.parametrize("override", [
@@ -65,12 +75,14 @@ def test_symlinked_logs_root_is_refused(storage, tmp_path):
     assert (outside / ".hidden").exists()
 
 
-def test_symlinked_log_entry_does_not_delete_persistent_target(storage):
+def test_symlinked_log_entry_refuses_rotation_and_preserves_target(storage):
     root, logs = storage
     (logs / "old-link").symlink_to(root / "goblin.sqlite")
-    reset_deployment_logs(Settings(_env_file=None), root)
+    with pytest.raises(ValueError):
+        reset_deployment_logs(Settings(_env_file=None), root)
     assert (root / "goblin.sqlite").read_bytes() == b"persistent state"
-    assert list(logs.iterdir()) == []
+    assert (logs / ".hidden").exists()
+    assert (logs / "old-link").is_symlink()
 
 
 def test_active_runtime_lease_prevents_log_reset(storage):
@@ -129,3 +141,65 @@ def test_nested_mount_is_rejected_before_cleanup(storage, monkeypatch):
     with pytest.raises(ValueError):
         reset_deployment_logs(Settings(_env_file=None), root)
     assert (logs / ".hidden").exists()
+
+
+def test_symlinked_archive_refuses_rotation(storage, tmp_path):
+    root, logs = storage
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / ARCHIVE_NAME).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        reset_deployment_logs(Settings(_env_file=None), root)
+    assert (logs / ".hidden").exists()
+    assert not list(outside.iterdir())
+
+
+def test_failed_rename_preserves_live_logs(storage, monkeypatch):
+    from pathlib import Path
+
+    root, logs = storage
+    def fail_rename(self, target):
+        raise OSError("synthetic rename failure")
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    with pytest.raises(OSError):
+        reset_deployment_logs(Settings(_env_file=None), root)
+    assert (logs / ".hidden").read_text() == "old"
+    assert not list((root / ARCHIVE_NAME).iterdir())
+
+
+def test_interrupted_after_rename_preserves_archive(storage, monkeypatch):
+    from scripts import prepare_deployment_logs
+
+    root, logs = storage
+    settings = Settings(_env_file=None)
+    def fail_sync(path):
+        raise OSError("synthetic interruption")
+    with monkeypatch.context() as patch:
+        patch.setattr(prepare_deployment_logs, "_sync_directory", fail_sync)
+        with pytest.raises(OSError):
+            reset_deployment_logs(settings, root)
+    assert not logs.exists()
+    generation, = (root / ARCHIVE_NAME).iterdir()
+    assert (generation / ".hidden").read_text() == "old"
+    assert reset_deployment_logs(settings, root) == logs
+    assert (generation / ".hidden").read_text() == "old"
+
+
+def test_hardlinked_log_entry_is_refused(storage):
+    import os
+
+    root, logs = storage
+    os.link(root / "goblin.sqlite", logs / "hardlink")
+    with pytest.raises(ValueError):
+        reset_deployment_logs(Settings(_env_file=None), root)
+    assert (logs / "hardlink").exists()
+    assert (root / "goblin.sqlite").read_bytes() == b"persistent state"
+
+
+def test_rotation_preserves_log_directory_mode(storage):
+    import stat
+
+    root, logs = storage
+    logs.chmod(0o750)
+    reset_deployment_logs(Settings(_env_file=None), root)
+    assert stat.S_IMODE(logs.stat().st_mode) == 0o750

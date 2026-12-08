@@ -73,7 +73,17 @@ docker compose \
   --env-file "$next_image_env" \
   -f "$next_compose" \
   config --quiet
+# Refuse an additional image download or runtime rotation if host storage
+# falls below the reserve. Existing service remains running at these checks.
+check_disk_reserve() {
+  if ! df -Pk -- "$app_dir" | awk 'NR == 2 { seen=1; if ($5+0 >= 70) print "GOBLIN_RESEARCH_DISK_WARNING usage=" $5 > "/dev/stderr"; if ($4 >= 5242880 && $5+0 < 85) ok=1 } END { exit !(seen && ok) }'; then
+    printf 'Refusing deployment: require at least 5 GiB available and less than 85%% disk usage\n' >&2
+    exit 75
+  fi
+}
+check_disk_reserve
 docker pull "$image"
+check_disk_reserve
 
 prepared_compose() {
   docker compose --project-directory "$app_dir" \
@@ -82,6 +92,26 @@ prepared_compose() {
 
 # Validate using the incoming image and actual .env before stopping the old bot.
 prepared_compose run --rm --no-deps --entrypoint python goblin -m scripts.prepare_deployment_logs validate --broker etoro_demo
+# Publication must succeed BEFORE stopping the old runtime. A partial batch
+# or an outdated unit is not a successful archival preflight.
+check_research_archive() {
+  local broker="$1"
+  local publisher_command
+  publisher_command="$(systemctl show goblin-log-publisher.service -p ExecStart --value)" || return 75
+  if ! grep -Eq -- '(^|[[:space:]])--require-complete([[:space:];]|$)' <<< "$publisher_command"; then
+    printf 'Refusing deployment: install the reviewed complete-publication unit first\n' >&2
+    return 75
+  fi
+  # Only these exact starts are authorized in the host sudoers policy.
+  # Never request an interactive password or broaden the deployment role.
+  if ! sudo -n /usr/bin/systemctl start goblin-log-publisher.service || \
+     ! sudo -n /usr/bin/systemctl start "goblin-log-verify-active@${broker}.service"; then
+    printf 'Refusing deployment: remote research archival preflight failed\n' >&2
+    return 75
+  fi
+}
+check_research_archive etoro_demo
+check_disk_reserve
 prepared_compose stop --timeout 120 goblin
 running="$(docker ps --filter 'name=^/goblin-bot$' --format '{{.Names}}')"
 if [[ -n "$running" ]]; then

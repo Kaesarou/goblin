@@ -1,0 +1,22 @@
+[Unit]
+Description=Verify complete active Goblin research snapshot (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/
+LoadCredential=github-token:/etc/goblin-log-publisher/github-token
+ExecStart=/usr/bin/python3 /opt/goblin-log-publisher/verify_research_remote.py --credential-file %d/github-token --broker %i --active --require-local-active
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+MemoryMax=512M
+CPUQuota=50%
+TimeoutStartSec=25min

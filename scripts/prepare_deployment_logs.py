@@ -1,4 +1,4 @@
-"""Deployment-only log reset. No broker access or trading-state mutation."""
+"""Deployment-only log rotation. No broker access or trading-state mutation."""
 
 from __future__ import annotations
 
@@ -7,13 +7,17 @@ import fcntl
 import json
 import os
 import re
+import stat
 import shutil
+from datetime import datetime, timezone
+from uuid import uuid4
 from pathlib import Path
 
 from app.config.settings import Settings
 from app.runtime.storage_scope import STORAGE_SCOPE_VERSION
 
 DATA_ROOT = Path("/app/data")
+ARCHIVE_NAME = ".research-archive"
 LOG_FIELDS = (
     "app_log_path", "journal_path", "market_log_path", "candle_journal_path",
     "errors_journal_path", "debug_decisions_journal_path", "daily_summary_path",
@@ -69,8 +73,9 @@ def validate_log_directory(settings: Settings, data_root: Path = DATA_ROOT) -> P
         Path(settings.alpaca_instrument_id_cache_path),
         Path(os.environ.get("GOBLIN_RESTART_GUARD_PATH", "data/runtime_restart_guard.json")),
     )
-    if any(_inside(path, logs) for path in persistent_paths):
-        raise ValueError("Persistent runtime state overlaps the logs directory")
+    archive = root / ARCHIVE_NAME
+    if any(_inside(path, logs) or _inside(path, archive) for path in persistent_paths):
+        raise ValueError("Persistent runtime state overlaps logs or the research archive")
 
     for field in LOG_FIELDS:
         path = Path(getattr(settings, field))
@@ -82,13 +87,41 @@ def validate_log_directory(settings: Settings, data_root: Path = DATA_ROOT) -> P
     # Never delete through a nested mount (including a mounted single file).
     if any(mount.is_relative_to(logs) for mount in _mountpoints()):
         raise ValueError("Refusing a nested mount inside logs")
+    if archive.is_symlink() or archive.resolve() != archive or (
+        archive.exists() and not archive.is_dir()
+    ):
+        raise ValueError("Refusing an unsafe research archive directory")
+    if any(mount.is_relative_to(archive) for mount in _mountpoints()):
+        raise ValueError("Refusing a separately or nested mounted research archive")
     return logs
+
+
+def _validate_archive_entries(logs: Path) -> None:
+    def raise_error(error: OSError) -> None:
+        raise error
+
+    for directory, subdirs, files in os.walk(logs, followlinks=False, onerror=raise_error):
+        for name in (*subdirs, *files):
+            entry = Path(directory) / name
+            info = entry.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Refusing to archive a link or non-regular log entry")
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def reset_deployment_logs(settings: Settings, data_root: Path = DATA_ROOT) -> Path:
     logs = validate_log_directory(settings, data_root)
     # Same lease as RuntimeStorageScope. The old Compose service must already
-    # have stopped; never erase evidence while a second runtime holds this lease.
+    # have stopped; never rotate evidence while a second runtime holds this lease.
     lock_path = data_root / ".goblin-runtime.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -99,13 +132,34 @@ def reset_deployment_logs(settings: Settings, data_root: Path = DATA_ROOT) -> Pa
         # previous log entries; the runtime will create it itself.
         if not logs.exists():
             return logs
-        for item in logs.iterdir():
-            if item.is_symlink() or not item.is_dir():
-                item.unlink()
-            else:
-                shutil.rmtree(item)
+        if not any(logs.iterdir()):
+            return logs
+        _validate_archive_entries(logs)
+        archive = data_root / ARCHIVE_NAME
+        archive.mkdir(mode=0o700, exist_ok=True)
+        validate_log_directory(settings, data_root)
+        # Rename on the same filesystem: no second copy, no destructive cleanup.
+        # If interrupted after rename, the complete old tree is already in the
+        # spool; a later reset must never remove or overwrite that generation.
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        destination = archive / f"{settings.broker}-{timestamp}-{uuid4().hex}"
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError("Archive generation already exists")
+        original = logs.stat()
+        logs.rename(destination)
+        _sync_directory(archive)
+        _sync_directory(data_root)
+        logs.mkdir(mode=0o700)
+        created = logs.stat()
+        if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+            os.chown(logs, original.st_uid, original.st_gid)
+        # Preserve directory permissions and supported Linux extended attributes,
+        # including a configured default ACL for the independent publisher.
+        shutil.copystat(destination, logs, follow_symlinks=False)
+        _sync_directory(logs)
+        _sync_directory(data_root)
         if any(logs.iterdir()):
-            raise RuntimeError("Logs directory is not empty after reset")
+            raise RuntimeError("Logs directory is not empty after rotation")
         return logs
     finally:
         os.close(lock_fd)
