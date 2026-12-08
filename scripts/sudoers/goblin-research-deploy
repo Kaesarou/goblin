@@ -1,0 +1,3 @@
+# Only exact, non-interactive service starts from the reviewed deployment scripts.
+# No wildcard unit, arbitrary systemctl option, shell, timer, or retention action.
+goblin-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl start goblin-log-publisher.service, /usr/bin/systemctl start goblin-log-verify-active@etoro_demo.service, /usr/bin/systemctl start goblin-log-verify-active@alpaca_demo.service
