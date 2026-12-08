@@ -456,3 +456,104 @@ def test_legacy_tombstone_is_not_automatically_removed(tmp_path):
     (legacy / "unreviewed").write_text("preserve")
     assert maintenance.maintain(lambda: object(), {"etoro_demo": root}, apply=True)
     assert (legacy / "unreviewed").read_text() == "preserve"
+
+
+def test_publication_retries_stale_ref_without_rewriting(tmp_path, monkeypatch, capsys):
+    class StaleRef(FakeGitHub):
+        stale = 0
+        patches = 0
+        previous = None
+
+        def request(self, method, suffix, payload=None):
+            if method == "PATCH":
+                self.previous = self.head
+                result = super().request(method, suffix, payload)
+                self.patches += 1
+                self.stale = 2
+                return result
+            if suffix == "/git/ref/heads/main" and self.stale:
+                self.stale -= 1
+                self.requests += 1
+                return {"object": {"sha": self.previous}}
+            return super().request(method, suffix, payload)
+
+    api = StaleRef()
+    sleeps = []
+    monkeypatch.setattr(remote.time, "sleep", sleeps.append)
+    store = remote.RemoteStore(api)
+    digest = store.put_chunk(b"data")
+    store.flush()
+    assert api.patches == 1
+    assert sleeps == [1, 2]
+    assert not store.pending
+    assert store.entry(remote.PREFIX + f"objects/{digest[:2]}/{digest}.bin")
+    assert "reason=HEAD_NOT_VISIBLE" in capsys.readouterr().out
+
+
+def test_publication_retries_missing_object_visibility(monkeypatch, capsys):
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    store.put_chunk(b"data")
+    original = store.entry
+    calls = 0
+
+    def stale_entry(path):
+        nonlocal calls
+        calls += 1
+        return None if calls == 1 else original(path)
+
+    monkeypatch.setattr(store, "entry", stale_entry)
+    monkeypatch.setattr(remote.time, "sleep", lambda _: None)
+    store.flush()
+    assert calls == 2
+    assert not store.pending
+    assert "reason=OBJECT_NOT_VISIBLE" in capsys.readouterr().out
+
+
+def test_persistent_mismatch_never_reports_success(monkeypatch):
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    store.put_chunk(b"data")
+    monkeypatch.setattr(store, "entry", lambda _: None)
+    sleeps = []
+    monkeypatch.setattr(remote.time, "sleep", sleeps.append)
+    with pytest.raises(remote.ReadbackError, match="OBJECT_NOT_VISIBLE"):
+        store.flush()
+    assert sleeps == [1, 2, 4, 8]
+    assert store.pending
+
+
+def test_unrelated_remote_head_fails_without_retry(monkeypatch):
+    class OtherWriter(FakeGitHub):
+        def request(self, method, suffix, payload=None):
+            result = super().request(method, suffix, payload)
+            if method == "PATCH":
+                self.head = self.commit(self.tree({"unrelated": "0" * 40}), [self.head])
+            return result
+
+    api = OtherWriter()
+    store = remote.RemoteStore(api)
+    store.put_chunk(b"data")
+    sleeps = []
+    monkeypatch.setattr(remote.time, "sleep", sleeps.append)
+    with pytest.raises(remote.ReadbackError, match="UNEXPECTED_REMOTE_HEAD"):
+        store.flush()
+    assert not sleeps
+    assert store.pending
+
+
+def test_readback_failure_has_safe_diagnostic(monkeypatch, tmp_path, capsys):
+    import sys
+
+    token = tmp_path / "credential"
+    token.write_text("test")
+    monkeypatch.setattr(remote, "GitHub", lambda token: FakeGitHub())
+
+    def fail(*args, **kwargs):
+        raise remote.ReadbackError("HEAD_NOT_VISIBLE")
+
+    monkeypatch.setattr(remote, "collect_remote", fail)
+    monkeypatch.setattr(sys, "argv", ["publisher", "--credential-file", str(token),
+                                     "--lock-file", str(tmp_path / "lock"), "--require-complete"])
+    assert remote.main() == 1
+    assert "reason=HEAD_NOT_VISIBLE" in capsys.readouterr().out

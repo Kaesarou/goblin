@@ -217,3 +217,16 @@ not writable by the deployment account. Test the exact invocations under
 that account before promoting either PR; a denied or failed start blocks
 deployment before the runtime is stopped. This is a narrow additional
 sudo grant, not a claim that existing Docker access is unprivileged.
+
+
+## Read-after-write resilience
+
+A successful GitHub ref PATCH is followed by a bounded read-only
+confirmation (immediate, then 1/2/4/8 second delays). The previous ref
+or a temporarily missing/mismatched expected tree entry may be retried.
+Any unrelated head, privacy failure, request-budget exhaustion or
+persistent mismatch remains a publication failure. No second PATCH,
+force push, weakened digest check or local deletion is introduced.
+Fixed diagnostic codes distinguish HEAD_NOT_VISIBLE,
+OBJECT_NOT_VISIBLE, PATCH_HEAD_MISMATCH and UNEXPECTED_REMOTE_HEAD
+without printing a token, path or response payload.
