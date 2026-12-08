@@ -6,29 +6,23 @@ The deployment helper atomically rotates stopped runtime logs into
 Runtime databases, environment files, and broker credentials are not inputs
 to the publisher. A source tree with links or special files is refused.
 
-Run the standalone standard-library publisher on the host, not in either
-trading container. It requires a dedicated clone of the **private**
-`Kaesarou/goblin-logs` repository on `main`, authenticated noninteractively.
-Never use a clone of the public Goblin runtime repo for logs. Configure a
-dedicated, repository-scoped write deploy key, verified SSH host keys, and
-the Git commit identity outside the code. Do not copy secrets into Git.
-The service account must be able to read both runtime log trees and write
-the dedicated clone. Do not grant the publisher a broker credential.
+Run the host publisher with the two Python modules
+`publish_research_logs.py` and `publish_research_remote.py` in the same
+directory. There is **no Git clone or local object cache**. The GitHub Git
+Data API stores blocks directly in the private repository. A dedicated
+fine-grained token restricted to `Kaesarou/goblin-logs` with Contents
+read/write and Metadata read permission is required. Store it as a root-owned
+0600 file `/etc/goblin-log-publisher/github-token`; systemd exposes it
+only as a service credential. Never put it in source, shell arguments,
+the broker .env, or logs. The publisher checks repository privacy before
+writes and rejects redirects, unexpected Git blob digests and divergent
+branch updates. Blocks are committed in bounded batches; a failed network
+request cannot delete source data. Partial progress can be resumed.
 
-Example once the account/permissions/key are configured:
-
-```bash
-git clone --depth 1 git@github.com:Kaesarou/goblin-logs.git /opt/goblin-log-publisher/repo
-git -C /opt/goblin-log-publisher/repo config user.name "Goblin log publisher"
-git -C /opt/goblin-log-publisher/repo config user.email "goblin-log-publisher@users.noreply.github.com"
-python3 /opt/goblin-log-publisher/publish_research_logs.py --repo /opt/goblin-log-publisher/repo
-```
-
-Install the publisher from the reviewed immutable Goblin commit, and use
-the provided systemd example with a dedicated account that has the required
-filesystem rights. Verify one manual run and the private remote manifest
-before enabling the timer. The service is independent of deployments and
-does not require either broker container to be running.
+The service account requires read-only ACLs to both log trees and archive
+spools, not access to SQLite or broker credentials. Use the reviewed
+systemd unit and manual validation before enabling its timer.
+The service is limited to 512 MiB memory and 50% of one CPU.
 
 `research/v1/<broker>/sealed/<generation>/manifest.json` is final,
 `research/v1/<broker>/active/manifest.json` is provisional (or absent).
@@ -40,15 +34,12 @@ member/record; incomplete tails must be discarded by the research reader.
 Never use an active manifest as an immutable holdout. The active source
 identity is useful for detecting rotation, not a durable runtime run ID.
 
-The first version deliberately does **not** delete source archives or
-remote objects. This is safe against push failure and retry, but is not
-yet a long-term disk retention solution. Monitor free space on the VPS and
-repository growth. Do not enable unattended publishing until end-to-end
-readback, disk usage, and a retention protocol are reviewed.
-
-If a push fails, the local commit remains; subsequent runs can retry.
-Concurrent writers/divergent history fail closed without force push.
-Use a dedicated clone; do not make manual changes inside its worktree.
+The publisher deliberately does **not** delete source archives or
+remote objects. Direct API publication eliminates accumulating local Git
+objects, but the archive spool still needs a separately validated retention
+protocol. Do not enable unattended publishing until end-to-end remote
+readback, disk usage and retention are reviewed. A failed request never
+triggers deletion, force push or a local history reset.
 
 ## Restore and integrity verification
 
@@ -69,7 +60,7 @@ or validate incomplete gzip or JSONL tails.
 ## VPS permissions and activation gates
 
 The example unit is deliberately **not** installed by the deployment workflow.
-On the VPS, provision the dedicated service account and its SSH key, and grant
+On the VPS, provision the dedicated service account and its scoped GitHub API credential, and grant
 read/traverse ACLs only to the two log directories and their archive spools
 (including defaults for newly created logs), plus access to traverse their
 parents. The archive spool itself is created with mode 0700 unless already
@@ -78,5 +69,5 @@ Do not pre-create a spool in a fresh uninitialized Alpaca data directory.
 Rotation preserves the previous logs directory's permissions, owner and
 supported extended attributes. Verify permissions with a real service-account
 read before activation. Never grant the publisher access to broker .env or
-SQLite files. No service-account configuration, SSH key, or retention policy
+SQLite files. No service-account configuration, API credential, or retention policy
 is assumed to have been installed by this PR.

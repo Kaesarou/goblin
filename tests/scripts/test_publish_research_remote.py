@@ -1,0 +1,159 @@
+import base64
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts import publish_research_logs as capture
+from scripts import publish_research_remote as remote
+
+
+class FakeGitHub:
+    """In-memory immutable Git object graph; no real API, token or network."""
+    def __init__(self):
+        self.requests = 0
+        self.private = True
+        self.blobs = {}
+        self.trees = {}
+        self.commits = {}
+        self.head = self.commit(self.tree({}), [])
+        self.fail_patch = False
+
+    def tree(self, paths):
+        key = hashlib.sha1(json.dumps(paths, sort_keys=True).encode()).hexdigest()
+        self.trees[key] = dict(paths)
+        return key
+
+    def commit(self, tree, parents):
+        key = hashlib.sha1(json.dumps([tree, parents]).encode()).hexdigest()
+        self.commits[key] = {"tree": {"sha": tree}, "parents": parents}
+        return key
+
+    def request(self, method, suffix, payload=None):
+        self.requests += 1
+        if suffix == "":
+            return {"full_name": "Kaesarou/goblin-logs", "private": self.private}
+        if suffix == "/git/ref/heads/main":
+            return {"object": {"sha": self.head}}
+        if method == "POST" and suffix == "/git/blobs":
+            content = base64.b64decode(payload["content"])
+            sha = remote.git_sha(content)
+            self.blobs[sha] = content
+            return {"sha": sha}
+        if method == "GET" and suffix.startswith("/git/blobs/"):
+            sha = suffix.rsplit("/", 1)[-1]
+            return {"encoding": "base64", "content": base64.b64encode(self.blobs[sha]).decode()}
+        if method == "GET" and suffix.startswith("/git/commits/"):
+            return self.commits[suffix.rsplit("/", 1)[-1]]
+        if method == "GET" and suffix.startswith("/git/trees/"):
+            paths = self.trees[suffix.rsplit("/", 1)[-1]]
+            entries = []
+            children = {}
+            for name, sha in paths.items():
+                first, sep, rest = name.partition("/")
+                if sep:
+                    children.setdefault(first, {})[rest] = sha
+                else:
+                    entries.append({"path": first, "type": "blob", "mode": "100644", "sha": sha})
+            for name, subtree in children.items():
+                entries.append({"path": name, "type": "tree", "mode": "040000", "sha": self.tree(subtree)})
+            return {"tree": entries, "truncated": False}
+        if method == "POST" and suffix == "/git/trees":
+            paths = dict(self.trees[payload["base_tree"]])
+            for entry in payload["tree"]:
+                assert entry["path"].startswith(remote.PREFIX)
+                paths[entry["path"]] = entry["sha"]
+            return {"sha": self.tree(paths)}
+        if method == "POST" and suffix == "/git/commits":
+            return {"sha": self.commit(payload["tree"], payload["parents"])}
+        if method == "PATCH" and suffix == "/git/refs/heads/main":
+            assert payload["force"] is False
+            if self.fail_patch:
+                raise OSError("synthetic outage")
+            sha = payload["sha"]
+            assert self.commits[sha]["parents"] == [self.head]
+            self.head = sha
+            return {"object": {"sha": sha}}
+        raise AssertionError((method, suffix))
+
+
+def source(tmp_path):
+    root = tmp_path / "source"
+    gen = "etoro_demo-20261208T100000Z-" + "a" * 32
+    sealed = root / capture.ARCHIVE_NAME / gen
+    sealed.mkdir(parents=True)
+    (sealed / "candles.jsonl").write_bytes(b"0123456789")
+    (root / "logs").mkdir()
+    return root, gen
+
+
+def test_private_required_before_writes():
+    api = FakeGitHub()
+    api.private = False
+    with pytest.raises(ValueError, match="non-private"):
+        remote.RemoteStore(api)
+    assert not api.blobs
+
+
+def test_remote_publication_readback_and_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "CHUNK_BYTES", 4)
+    root, gen = source(tmp_path)
+    api = FakeGitHub()
+    # The tiny test chunk size is for data; manifests need their normal limit.
+    original = remote.RemoteStore.manifest
+    def manifest(self, path, doc, *, immutable):
+        self._stage(path, json.dumps(doc, sort_keys=True).encode(), immutable=immutable)
+        self.flush()
+    monkeypatch.setattr(remote.RemoteStore, "manifest", manifest)
+    store = remote.RemoteStore(api)
+    remote.collect_remote(store, {"etoro_demo": root})
+    path = remote.PREFIX + f"etoro_demo/sealed/{gen}/manifest.json"
+    document = json.loads(store.read_blob(store.entry(path)))
+    entry = document["files"]["candles.jsonl"]
+    restored = b"".join(store.read_blob(store.entry(remote.PREFIX + f"objects/{d[:2]}/{d}.bin"))
+                        for d in entry["chunks"])
+    assert restored == b"0123456789"
+    head = api.head
+    remote.collect_remote(remote.RemoteStore(api), {"etoro_demo": root})
+    assert api.head == head
+    assert (root / capture.ARCHIVE_NAME / gen / "candles.jsonl").exists()
+
+
+def test_failed_push_keeps_source_and_manifest_unpublished(tmp_path):
+    root, gen = source(tmp_path)
+    api = FakeGitHub()
+    api.fail_patch = True
+    with pytest.raises(OSError):
+        remote.collect_remote(remote.RemoteStore(api), {"etoro_demo": root})
+    assert (root / capture.ARCHIVE_NAME / gen / "candles.jsonl").read_bytes() == b"0123456789"
+    assert remote.RemoteStore(api).entry(remote.PREFIX + f"etoro_demo/sealed/{gen}/manifest.json") is None
+    api.fail_patch = False
+    remote.collect_remote(remote.RemoteStore(api), {"etoro_demo": root})
+
+
+def test_budget_commits_progress_without_deleting_source(monkeypatch):
+    monkeypatch.setattr(remote, "MAX_BLOB_WRITES", 2)
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    one = store.put_chunk(b"one")
+    two = store.put_chunk(b"two")
+    with pytest.raises(remote.WorkBudget):
+        store.put_chunk(b"three")
+    next_store = remote.RemoteStore(api)
+    assert next_store.put_chunk(b"one") == one
+    assert next_store.put_chunk(b"two") == two
+    assert next_store.blob_writes == 0
+    next_store.put_chunk(b"three")
+    next_store.flush()
+    assert next_store.blob_writes == 1
+
+
+def test_immutable_conflict_refused():
+    api = FakeGitHub()
+    store = remote.RemoteStore(api)
+    path = remote.PREFIX + "sealed-test"
+    store._stage(path, b"one", immutable=True)
+    store.flush()
+    with pytest.raises(ValueError, match="Immutable"):
+        store._stage(path, b"two", immutable=True)

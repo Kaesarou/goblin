@@ -7,14 +7,11 @@ The publisher never deletes source files and never uses force-push.
 """
 from __future__ import annotations
 
-import argparse
-import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -25,11 +22,6 @@ SOURCES = {
 ARCHIVE_NAME = ".research-archive"
 NAMESPACE = Path("research/v1")
 CHUNK_BYTES = 8 * 1024 * 1024
-REMOTE_URLS = {
-    "git@github.com:Kaesarou/goblin-logs.git",
-    "ssh://git@github.com/Kaesarou/goblin-logs.git",
-    "https://github.com/Kaesarou/goblin-logs.git",
-}
 
 
 class SnapshotChanged(RuntimeError):
@@ -58,7 +50,9 @@ def _atomic_write(path: Path, payload: bytes) -> None:
             os.unlink(temporary)
 
 
-def _put_chunk(store: Path, data: bytes) -> str:
+def _put_chunk(store, data: bytes) -> str:
+    if not isinstance(store, Path):
+        return store.put_chunk(data)
     digest = hashlib.sha256(data).hexdigest()
     target = store / "objects" / digest[:2] / (digest + ".bin")
     if target.exists() or target.is_symlink():
@@ -71,7 +65,7 @@ def _put_chunk(store: Path, data: bytes) -> str:
     return digest
 
 
-def _read_file(path: Path, store: Path, sealed: bool) -> dict:
+def _read_file(path: Path, store, sealed: bool) -> dict:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         before = os.fstat(handle.fileno())
@@ -114,7 +108,7 @@ def _read_file(path: Path, store: Path, sealed: bool) -> dict:
         }
 
 
-def snapshot_tree(source: Path, store: Path, *, sealed: bool) -> dict:
+def snapshot_tree(source: Path, store, *, sealed: bool) -> dict:
     _safe_directory(source)
     root_stat = source.stat()
     # Reject nested mounts as well as symlinks, including same-device bind mounts.
@@ -198,70 +192,13 @@ def collect(store: Path, sources: dict[str, Path] = SOURCES) -> None:
         _manifest(target, {**doc, "broker": broker})
 
 
-def _git(repo: Path, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    ).stdout
-
-
-def _check_worktree(repo: Path) -> None:
-    for args in (
-        ("diff", "--name-only", "-z"),
-        ("diff", "--cached", "--name-only", "-z"),
-        ("ls-files", "--others", "--exclude-standard", "-z"),
-    ):
-        for name in _git(repo, *args).split(b"\0"):
-            if name and not name.startswith(b"research/v1/"):
-                raise ValueError("Unrelated changes in publisher clone")
-
-
-def publish(repo: Path) -> None:
-    repo = repo.absolute()
-    _safe_directory(repo)
-    _safe_directory(repo / ".git")
-    for args in (("remote", "get-url", "--all", "origin"),
-                 ("remote", "get-url", "--push", "--all", "origin")):
-        urls = _git(repo, *args).decode().splitlines()
-        if len(urls) != 1 or urls[0] not in REMOTE_URLS:
-            raise ValueError("Refusing unexpected Git repository or push destination")
-    if _git(repo, "branch", "--show-current").decode().strip() != "main":
-        raise ValueError("Publisher requires main")
-    lock = os.open(repo / ".git" / "goblin-publisher.lock",
-                   os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _check_worktree(repo)
-        # Reconcile a normal fast-forward only; a competing writer or
-        # divergent history must never trigger reset, rebase or force-push.
-        _git(repo, "fetch", "origin", "main")
-        _git(repo, "merge", "--ff-only", "origin/main")
-        collect(repo / NAMESPACE)
-        _check_worktree(repo)
-        if (repo / NAMESPACE).exists():
-            _git(repo, "add", "--", str(NAMESPACE))
-        if _git(repo, "diff", "--cached", "--name-only", "-z"):
-            _git(repo, "commit", "-m", "Publish DEMO research log snapshots")
-        _git(repo, "push", "origin", "HEAD:refs/heads/main")
-        # No local deletion until a separate, independently verified
-        # remote-retention protocol is implemented and activated.
-        print("GOBLIN_RESEARCH_LOG_PUBLICATION_OK", flush=True)
-    finally:
-        os.close(lock)
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, type=Path)
-    args = parser.parse_args()
-    try:
-        publish(args.repo)
-    except Exception as exc:
-        # Never print raw broker content, Git output, URLs or environment.
-        print(f"GOBLIN_RESEARCH_LOG_PUBLICATION_FAILED type={type(exc).__name__}", flush=True)
-        return 1
-    return 0
+    # Works both from an installed standalone scripts directory and as a module.
+    if __package__:
+        from .publish_research_remote import main as remote_main
+    else:
+        from publish_research_remote import main as remote_main
+    return remote_main()
 
 
 if __name__ == "__main__":

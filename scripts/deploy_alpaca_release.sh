@@ -66,7 +66,17 @@ compose() {
 }
 docker compose --project-name "$project" --project-directory "$app_dir" \
   --env-file "$next_image_env" -f "$next_compose" config --quiet
+# Refuse an additional image download or runtime rotation if host storage
+# falls below the reserve. Existing service remains running at these checks.
+check_disk_reserve() {
+  if ! df -Pk -- "$app_dir" | awk 'NR == 2 { seen=1; if ($4 >= 5242880 && $5+0 < 85) ok=1 } END { exit !(seen && ok) }'; then
+    printf 'Refusing deployment: require at least 5 GiB available and less than 85%% disk usage\n' >&2
+    exit 75
+  fi
+}
+check_disk_reserve
 docker pull "$image"
+check_disk_reserve
 # Uses the same Compose env_file parsing as the service, without a broker,
 # network request, SQLite write or competing runtime process.
 docker compose --project-name "$project" --project-directory "$app_dir" \
