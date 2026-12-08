@@ -1,0 +1,19 @@
+[Unit]
+Description=Publish Goblin DEMO research logs to the private repository
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=goblin-log-publisher
+Group=goblin-log-publisher
+ExecStart=/usr/bin/python3 /opt/goblin-log-publisher/publish_research_logs.py --repo /opt/goblin-log-publisher/repo
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/goblin-log-publisher/repo
+TimeoutStartSec=25min

@@ -1,0 +1,11 @@
+[Unit]
+Description=Publish Goblin research logs every 30 minutes
+
+[Timer]
+OnCalendar=*:0/30
+Persistent=true
+RandomizedDelaySec=30
+Unit=goblin-log-publisher.service
+
+[Install]
+WantedBy=timers.target
