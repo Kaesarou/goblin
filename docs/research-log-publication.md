@@ -201,3 +201,19 @@ alert. During a prolonged remote outage, continue attempting publication
 and retain unverified data; new deployments are blocked. A running bot
 can still grow active journals, so a sustained outage needs operator
 intervention rather than a claim of unlimited autonomous storage.
+
+
+## Non-interactive deployment authorization
+
+The SSH deployment account must not rely on an interactive polkit agent.
+Install the reviewed `scripts/sudoers/goblin-research-deploy` as root at
+`/etc/sudoers.d/goblin-research-deploy`, mode 0440, after validating with
+`visudo -cf`. Both release scripts use `sudo -n /usr/bin/systemctl start`
+only for the publisher and the respective broker-specific readback service.
+The policy permits exactly the three listed start invocations and grants
+no wildcard, arbitrary service management, retention invocation or shell.
+Ensure the unit files, publisher modules and their parent directories are
+not writable by the deployment account. Test the exact invocations under
+that account before promoting either PR; a denied or failed start blocks
+deployment before the runtime is stopped. This is a narrow additional
+sudo grant, not a claim that existing Docker access is unprivileged.

@@ -102,8 +102,10 @@ check_research_archive() {
     printf 'Refusing deployment: install the reviewed complete-publication unit first\n' >&2
     return 75
   fi
-  if ! systemctl start goblin-log-publisher.service || \
-     ! systemctl start "goblin-log-verify-active@${broker}.service"; then
+  # Only these exact starts are authorized in the host sudoers policy.
+  # Never request an interactive password or broaden the deployment role.
+  if ! sudo -n /usr/bin/systemctl start goblin-log-publisher.service || \
+     ! sudo -n /usr/bin/systemctl start "goblin-log-verify-active@${broker}.service"; then
     printf 'Refusing deployment: remote research archival preflight failed\n' >&2
     return 75
   fi

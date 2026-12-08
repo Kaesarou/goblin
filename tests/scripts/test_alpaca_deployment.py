@@ -170,6 +170,16 @@ else:
     sys.exit(2)
 ''')
     fake_systemctl.chmod(0o755)
+    fake_sudo = tmp_path / "sudo"
+    fake_sudo.write_text(
+        "#!/bin/sh\n"
+        'test "$#" -eq 4 && test "$1" = -n && test "$2" = /usr/bin/systemctl '
+        '&& test "$3" = start || exit 99\n'
+        'if [ "$DEPLOY_TEST_FAILURE" = sudo_denied ]; then exit 1; fi\n'
+        'shift 2\n'
+        'exec systemctl "$@"\n'
+    )
+    fake_sudo.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("DEPLOY_TEST_CALLS", str(calls))
     monkeypatch.setenv("DEPLOY_TEST_IMAGE", IMAGE)
@@ -206,7 +216,7 @@ def test_successful_release_only_controls_its_explicit_compose_project(deploymen
 
 @pytest.mark.parametrize("failure", [
     "configuration", "pull", "owner", "log_validation",
-    "old_publisher", "publication", "readback",
+    "old_publisher", "publication", "readback", "sudo_denied",
 ])
 def test_failed_preparation_leaves_existing_containers_and_release_untouched(deployment, failure):
     app_dir, run = deployment
