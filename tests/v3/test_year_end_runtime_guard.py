@@ -30,7 +30,7 @@ def test_runtime_blocks_new_risk_keeps_observation_and_exit_intent(tmp_path):
     assert runtime._open_dispatch_block_reason("AAPL", holiday, holiday) == YEAR_END_NEW_RISK_BLACKOUT
     assert runtime._open_dispatch_block_reason("AAPL", monday, monday) is None
     assert runtime._open_dispatch_block_reason("AAPL", monday, datetime(2026, 12, 22, 16, tzinfo=UTC)) == "entry_session_quote_not_current"
-    assert runtime._open_dispatch_block_reason("AAPL", monday, monday.replace(hour=21)) == "too_close_to_session_end"
+    assert runtime._open_dispatch_block_reason("AAPL", monday, monday.replace(hour=20)) == "too_close_to_session_end"
     assert runtime._open_dispatch_block_reason("UNKNOWN", monday, monday) == "entry_session_unknown_symbol"
     runtime.mutation_runner.close(wait=True)
     runtime.maintenance_runner.close(wait=True)
