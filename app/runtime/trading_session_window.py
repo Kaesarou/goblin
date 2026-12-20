@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 from app.config.settings import HistoricalReplaySettings
 from app.instruments.models import AssetClass
+from app.runtime.year_end_entry_guard import YEAR_END_NEW_RISK_BLACKOUT, blackout_dates
 
 SESSION_CLOSED = 'session_closed'
 SESSION_TRADABLE = 'session_tradable'
@@ -108,7 +109,10 @@ class TradingSessionService:
         self,
         configs: dict[AssetClass, AssetTradingSessionConfig],
         timezone_name: str,
+        *,
+        year_end_entry_guard: bool = False,
     ):
+        self.year_end_entry_guard = year_end_entry_guard
         self.configs = configs
         self.timezone = ZoneInfo(timezone_name)
         self._timezone_by_asset_class = {
@@ -120,6 +124,9 @@ class TradingSessionService:
         return {
             asset_class.value: {
                 'timezone': self._timezone_by_asset_class[asset_class].key,
+                **({'new_risk_blackout_dates': sorted(
+                    day.isoformat() for day in blackout_dates(asset_class)
+                )} if self.year_end_entry_guard else {}),
                 'local_windows': [
                     f'{session.start:%H:%M}-{session.end:%H:%M}'
                     for session in config.sessions
@@ -143,7 +150,13 @@ class TradingSessionService:
 
         if equity and active_session[0].weekday() >= 5:
             return self._decision_closed(asset_class)
-        return self._decision_active(asset_class, local_now, active_session)
+        decision = self._decision_active(asset_class, local_now, active_session)
+        if self.year_end_entry_guard and local_now.date() in blackout_dates(asset_class):
+            # Keep collection, session identity and existing exit semantics.
+            return decision._replace(
+                new_entries_allowed=False, reason=YEAR_END_NEW_RISK_BLACKOUT,
+            )
+        return decision
 
     def _decision_24_7(self, asset_class: AssetClass) -> TradingSessionDecision:
         return TradingSessionDecision(
@@ -248,12 +261,13 @@ EU_REGULAR_SESSION = AssetTradingSessionConfig(
 CRYPTO_SESSION = AssetTradingSessionConfig(AssetClass.CRYPTO, (), 'UTC')
 
 
-def regular_market_session_service() -> TradingSessionService:
+def regular_market_session_service(*, year_end_entry_guard: bool = False) -> TradingSessionService:
     return TradingSessionService(
         configs={config.asset_class: config for config in (
             US_REGULAR_SESSION, EU_REGULAR_SESSION, CRYPTO_SESSION,
         )},
         timezone_name='UTC',
+        year_end_entry_guard=year_end_entry_guard,
     )
 
 
