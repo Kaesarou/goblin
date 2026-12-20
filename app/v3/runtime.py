@@ -22,6 +22,7 @@ from app.runtime.runtime_policy import (
 )
 from app.runtime.session_runtime import session_timestamp_rejection_reason
 from app.runtime.trading_session_window import TradingSessionDecision
+from app.runtime.year_end_entry_guard import YEAR_END_NEW_RISK_BLACKOUT
 from app.v3.book import InventoryBook
 from app.v3.decision_window import (
     V3DecisionWindowBatch as _DecisionWindowBatch,
@@ -43,7 +44,7 @@ from app.v3.shadow_exchange_calendar import session_for_shadow_bar
 
 logger = logging.getLogger(__name__)
 
-V3_RUNTIME_CONTRACT_VERSION = "inventory_runtime_v3_8"
+V3_RUNTIME_CONTRACT_VERSION = "inventory_runtime_v3_9"
 
 _MATERIAL_DECISION_REASONS = frozenset(
     {
@@ -153,6 +154,7 @@ class GoblinV3Runtime:
             runtime_state_store=runtime_state_store,
             risk_config=config.risk,
             equity_reference=lambda: (self._current_run_equity, self._equity_observed_at),
+            open_dispatch_block_reason=self._open_dispatch_block_reason,
             strategy_version=config.strategy.name,
             model_version=(
                 planner.recoverability_scorer.artifact.model_version
@@ -1333,6 +1335,9 @@ class GoblinV3Runtime:
         for symbol, decision in decisions.items():
             previous = self.session_decisions.get(symbol)
             self.session_decisions[symbol] = decision
+            if (decision.reason == YEAR_END_NEW_RISK_BLACKOUT
+                    and (previous is None or previous.reason != YEAR_END_NEW_RISK_BLACKOUT)):
+                self._retain_reduce_only({symbol})
             if previous is None or previous.state_signature() != decision.state_signature():
                 self.trade_journal.write("v3_session_state", {
                     "symbol": symbol,
@@ -1394,6 +1399,28 @@ class GoblinV3Runtime:
             and self.coordinator.entry_allowed(symbol)
             and self.executor.new_risk_allowed
         )
+
+    def _open_dispatch_block_reason(self, symbol: str, quote_at: datetime, now: datetime) -> str | None:
+        # Only the actual runtime bootstrap opts in. Historical/research
+        # session service and fake/test runtimes without the guard are unchanged.
+        service = self.trading_session_service
+        if not getattr(service, "year_end_entry_guard", False):
+            return None
+        if symbol not in self.asset_class_by_symbol:
+            return "entry_session_unknown_symbol"
+        if quote_at.tzinfo is None or now.tzinfo is None:
+            return "entry_session_unqualified_timestamp"
+        decision = self._session_at(symbol, now)
+        if not decision.session_active or not decision.new_entries_allowed:
+            return decision.reason
+        quote_session = self._session_at(symbol, quote_at)
+        if (not quote_session.session_active or not quote_session.new_entries_allowed
+                or quote_session.session_key != decision.session_key
+                or quote_at > now):
+            return "entry_session_quote_not_current"
+        if self._stop_requested:
+            return "runtime_stopping"
+        return None
 
     def _transport_entry_allowed(self) -> bool:
         if not self.live_market_data.requires_websocket_health:
