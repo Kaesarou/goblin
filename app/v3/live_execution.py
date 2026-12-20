@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 
@@ -110,6 +110,12 @@ class _BrokerReconciliationContext:
     expectations: tuple[_BrokerLegExpectation, ...]
 
 
+@dataclass(frozen=True)
+class _LocalOpenBlocked:
+    # Produced only by our pre-call guard, never a broker response.
+    reason: str
+
+
 class V3BrokerExecutor:
     """Translate V3 intents into restart-safe broker mutations.
 
@@ -131,7 +137,9 @@ class V3BrokerExecutor:
         runtime_state_store: V3RuntimeStateStore | None = None,
         risk_config=None,
         equity_reference=None,
+        open_dispatch_block_reason: Callable[[str, datetime, datetime], str | None] | None = None,
     ) -> None:
+        self.open_dispatch_block_reason = open_dispatch_block_reason
         self.risk_config = risk_config
         self.equity_reference = equity_reference
         self._open_reservations: dict[str, tuple[str, float]] = {}
@@ -317,6 +325,8 @@ class V3BrokerExecutor:
         if (not self.new_risk_allowed or symbol in self._open_by_symbol
                 or action in self._open_action_ids):
             return False
+        if self._open_block_reason(intent, snapshot.timestamp) is not None:
+            return False
         if self.risk_config is not None:
             equity, observed_at = (self.equity_reference()
                                    if callable(self.equity_reference) else (None, None))
@@ -370,6 +380,26 @@ class V3BrokerExecutor:
             self._release_open(symbol, action)
             self._open_action_ids.discard(action)
         return scheduled
+
+    def _open_block_reason(self, intent: OrderIntent, quote_at: datetime) -> str | None:
+        if self.open_dispatch_block_reason is None:
+            return None
+        try:
+            return self.open_dispatch_block_reason(
+                intent.symbol.strip().upper(), quote_at, _utc_now(),
+            )
+        except Exception:
+            # Unknown local authority must never cause a new BUY.
+            return "entry_session_authority_unavailable"
+
+    def _submit_guarded_open(self, intent, quote_at, stop_loss, take_profit, identity):
+        reason = self._open_block_reason(intent, quote_at)
+        if reason is not None:
+            return _LocalOpenBlocked(reason)
+        return self.broker.open_position(
+            intent.symbol, "BUY", float(intent.notional), stop_loss, take_profit,
+            **identity,
+        )
 
     def _release_open(self, symbol: str, action: str) -> None:
         if self._open_by_symbol.get(symbol) == action:
@@ -503,9 +533,8 @@ class V3BrokerExecutor:
                 kind="v3_open_position",
                 task_id=f"v3-open:{action_id}",
                 context=context,
-                operation=lambda: self.broker.open_position(
-                    intent.symbol, "BUY", float(intent.notional), stop_loss, take_profit,
-                    **identity,
+                operation=lambda: self._submit_guarded_open(
+                    intent, snapshot.timestamp, stop_loss, take_profit, identity,
                 ),
                 lane=BrokerTaskLane.STANDARD,
             )
@@ -1672,6 +1701,28 @@ class V3BrokerExecutor:
             return []
         symbol = context.intent.symbol.strip().upper()
         error = completion.error
+        if error is None and isinstance(completion.value, _LocalOpenBlocked):
+            # The worker proved no broker call was made. Persist terminal
+            # non-dispatch before releasing the reservation or resting intent.
+            # Do not classify it as a rejection received from the broker.
+            stored = self._append(
+                event_type="ORDER_SUBMISSION_FAILED",
+                inventory_id=context.inventory_id,
+                event_id=f"{action}:local-open-blocked",
+                payload={
+                    "action_id": action, "symbol": symbol,
+                    "client_order_id": context.client_order_id,
+                    "reason": completion.value.reason,
+                    "source": "local_pre_broker_dispatch_guard",
+                    "broker_call_attempted": False,
+                },
+            )
+            if not stored:
+                self.halted_reason = "local_open_block_not_persisted"
+                raise RuntimeError("Durable local BUY block could not be persisted")
+            self._pending_actions.discard(action)
+            self._finalize_open_action(context)
+            return [context.intent.intent_id]
         # Only a structured broker terminal status creates OpenPositionRejectedError.
         # Error text, even a literal "eToro order rejected:", is never proof.
         if error is not None and not isinstance(error, OpenPositionRejectedError):
