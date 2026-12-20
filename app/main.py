@@ -338,7 +338,7 @@ def _run_main(settings: Settings, storage: RuntimeStorageScope) -> None:
         latest_payload_schema_path=latest_payload_schema_path,
     )
 
-    trading_session_service = regular_market_session_service()
+    trading_session_service = regular_market_session_service(year_end_entry_guard=True)
     manifest = build_v3_run_manifest(
         settings=settings,
         trading_session_service=trading_session_service,
